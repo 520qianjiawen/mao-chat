@@ -279,7 +279,7 @@ async function main() {
     version,
     name: `MAO Chat ${version}`,
     pub_date: new Date().toISOString(),
-    notes: `<h3>MAO Chat v${version} 更新说明</h3><ul><li>新增 MOSS-TTS 8B（MLX 8-bit 旗舰克隆）与自定义模型存储目录，支持外接硬盘存放大模型</li><li>新增模型下载源一键切换（Hugging Face 官方 / HF-Mirror 国内加速 / 自定义镜像），镜像异常时自动回退官方源</li><li>新增术语表（Glossary）与双语 SRT 字幕上下文翻译：支持直接导入/导出双语 SRT，自动保留时间轴</li><li>新增轻量 CLI 与标准 MCP Server（<code>mao-chat</code>）：支持外部 Agent 调用离线语音合成、精准 SRT 转录、字幕翻译与一键视频配音（自动语速对齐 + 背景闪避混音）</li><li>安装包深度瘦身：剔除桌面端冗余浏览器 WASM 运行时与无用 sourcemap，大幅缩小体积与更新下载耗时</li></ul>`,
+    notes: `<h3>MAO Chat v${version} 更新说明</h3><ul><li>修复 macOS 应用内自动更新在退出后被系统清理进程中断的问题：新增下载 SHA-256 校验、退出前预挂载（<code>-noverify -private</code>）与预解压、退出后毫秒级原子替换与自动回滚</li><li>新增 MOSS-TTS 8B（MLX 8-bit 旗舰克隆）与自定义模型存储目录，支持外接硬盘存放大模型</li><li>新增模型下载源一键切换（Hugging Face 官方 / HF-Mirror 国内加速 / 自定义镜像），镜像异常时自动回退官方源</li><li>新增术语表（Glossary）与双语 SRT 字幕上下文翻译：支持直接导入/导出双语 SRT，自动保留时间轴</li><li>新增轻量 CLI 与标准 MCP Server（<code>mao-chat</code>）：支持外部 Agent 调用离线语音合成、精准 SRT 转录、字幕翻译与一键视频配音（自动语速对齐 + 背景闪避混音）</li><li>安装包深度瘦身：剔除桌面端冗余浏览器 WASM 运行时与无用 sourcemap，大幅缩小体积与更新下载耗时</li></ul>`,
     files: {
       'darwin-arm64': {
         url: dmgPublicUrl,

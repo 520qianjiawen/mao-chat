@@ -1,11 +1,126 @@
 const { autoUpdater } = require('electron-updater');
 const { app, ipcMain, shell } = require('electron');
 const https = require('https');
+const crypto = require('crypto');
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
-const { spawn } = require('child_process');
+const childProcess = require('child_process');
 
 const R2_UPDATE_MANIFEST_URL = process.env.MAO_CHAT_UPDATE_URL || 'https://software.asg.li/mao-chat/latest-mac.json';
+
+function shellQuote(value) {
+  return `'${String(value).replace(/'/g, `'\\''`)}'`;
+}
+
+function execFileAsync(cmd, args, options = {}) {
+  return new Promise((resolve, reject) => {
+    childProcess.execFile(cmd, args, options, (err, stdout, stderr) => {
+      if (err) {
+        const detail = (stderr || stdout || err.message || '').toString().trim();
+        reject(new Error(detail ? `${cmd} failed: ${detail}` : `${cmd} failed`));
+        return;
+      }
+      resolve({ stdout: stdout?.toString() || '', stderr: stderr?.toString() || '' });
+    });
+  });
+}
+
+function findAppBundleInDir(dir) {
+  const preferred = path.join(dir, 'MAO Chat.app');
+  if (fs.existsSync(preferred)) return preferred;
+  const entries = fs.readdirSync(dir, { withFileTypes: true });
+  const appEntry = entries.find((e) => e.isDirectory() && e.name.endsWith('.app'));
+  return appEntry ? path.join(dir, appEntry.name) : null;
+}
+
+function buildMacSwapScript({
+  currentPid,
+  targetAppPath,
+  stagingAppPath,
+  backupAppPath,
+  dmgPath,
+  logPath = '/tmp/mao_auto_updater.log',
+}) {
+  return `#!/bin/bash
+exec > ${shellQuote(logPath)} 2>&1
+trap '' HUP
+echo "=== MAO Chat Auto-Update Swap started at $(date) ==="
+TARGET_APP=${shellQuote(targetAppPath)}
+STAGING_APP=${shellQuote(stagingAppPath)}
+BACKUP_APP=${shellQuote(backupAppPath)}
+echo "Target app: $TARGET_APP"
+echo "Staging app: $STAGING_APP"
+
+COUNT=0
+while kill -0 ${Number(currentPid)} 2>/dev/null; do
+    sleep 0.05
+    COUNT=$((COUNT+1))
+    if [ $COUNT -gt 100 ]; then
+        kill -9 ${Number(currentPid)} 2>/dev/null
+        break
+    fi
+done
+echo "Old process exited after $COUNT checks."
+
+rm -rf "$BACKUP_APP"
+if [ -e "$TARGET_APP" ]; then
+    mv "$TARGET_APP" "$BACKUP_APP"
+fi
+
+if mv "$STAGING_APP" "$TARGET_APP"; then
+    echo "Swapped staging app into place. Relaunching..."
+    open -n -a "$TARGET_APP"
+    rm -rf "$BACKUP_APP"
+    ${dmgPath ? `rm -f ${shellQuote(dmgPath)}` : ''}
+    echo "Update succeeded!"
+    rm -f "$0"
+    exit 0
+fi
+
+echo "Atomic swap failed! Rolling back backup..."
+if [ -e "$BACKUP_APP" ] && [ ! -e "$TARGET_APP" ]; then
+    mv "$BACKUP_APP" "$TARGET_APP"
+fi
+rm -rf "$STAGING_APP"
+if [ -d "$TARGET_APP" ]; then
+    open -n -a "$TARGET_APP"
+fi
+rm -f "$0"
+exit 1
+`;
+}
+
+function resolveMacTargetAppPath(execPath = process.execPath) {
+  const match = String(execPath || '').match(/^(.+?\.app)\/Contents\/MacOS\//);
+  if (match && fs.existsSync(match[1])) {
+    return match[1];
+  }
+  return '/Applications/MAO Chat.app';
+}
+
+function cleanupStaleUpdateArtifacts(targetAppPath, tempDir = os.tmpdir()) {
+  try {
+    const parentDir = path.dirname(targetAppPath);
+    const appBase = path.basename(targetAppPath);
+    if (fs.existsSync(parentDir)) {
+      for (const name of fs.readdirSync(parentDir)) {
+        if (name.startsWith(`.${appBase}.staging.`) || name.startsWith(`.${appBase}.backup.`)) {
+          fs.rmSync(path.join(parentDir, name), { recursive: true, force: true });
+        }
+      }
+    }
+  } catch (_) {}
+  try {
+    if (fs.existsSync(tempDir)) {
+      for (const name of fs.readdirSync(tempDir)) {
+        if (name.startsWith('mao_updater_') && name.endsWith('.sh')) {
+          fs.rmSync(path.join(tempDir, name), { force: true });
+        }
+      }
+    }
+  } catch (_) {}
+}
 
 function semverGt(v1, v2) {
   const p1 = (v1 || '').replace(/^v/, '').split('.').map(n => parseInt(n, 10) || 0);
@@ -213,6 +328,7 @@ class UpdateManager {
         releaseNotes: manifest.notes || `MAO Chat v${manifest.version}`,
         downloadUrl,
         size: fileInfo?.size || 0,
+        sha256: fileInfo?.sha256 || null,
       };
     } catch (err) {
       console.warn('[UpdateManager] R2 update check failed:', err.message);
@@ -377,6 +493,10 @@ class UpdateManager {
       this._sendStatus({ status: 'downloading' });
 
       const file = fs.createWriteStream(targetPath);
+      const expectedSha256 = typeof this._updateInfo?.sha256 === 'string' && this._updateInfo.sha256
+        ? this._updateInfo.sha256.trim().toLowerCase()
+        : null;
+      const hash = expectedSha256 ? crypto.createHash('sha256') : null;
       let settled = false;
 
       const fail = (err) => {
@@ -397,6 +517,13 @@ class UpdateManager {
       // #3: Wait for file stream to fully flush before resolving
       file.on('finish', () => {
         if (settled) return;
+        if (hash && expectedSha256) {
+          const actualSha256 = hash.digest('hex').toLowerCase();
+          if (actualSha256 !== expectedSha256) {
+            fail(new Error('安装包校验失败（SHA-256 不匹配），请重试'));
+            return;
+          }
+        }
         settled = true;
         this._sendStatus({ status: 'downloaded' });
         resolve();
@@ -406,6 +533,7 @@ class UpdateManager {
           setTimeout(() => {
             this._installUpdate().catch((err) => {
               console.error('[UpdateManager] Auto launch installer failed:', err);
+              this._sendStatus({ status: 'error', message: err.message || String(err) });
             });
           }, 600);
         }
@@ -438,6 +566,9 @@ class UpdateManager {
           // #5: Use pipe for backpressure handling
           response.on('data', (chunk) => {
             receivedBytes += chunk.length;
+            if (hash) {
+              hash.update(chunk);
+            }
             if (totalBytes > 0) {
               this._sendProgress({
                 percent: Math.round((receivedBytes / totalBytes) * 100),
@@ -486,95 +617,96 @@ class UpdateManager {
     });
   }
 
-  _installMacUpdate() {
-    return new Promise((resolve, reject) => {
-      try {
-        const dmgPath = this.downloadPath;
-        if (!dmgPath || !fs.existsSync(dmgPath)) {
-          this._isInstalling = false;
-          return reject(new Error('DMG 安装包不存在'));
-        }
+  async _installMacUpdate() {
+    const dmgPath = this.downloadPath;
+    if (!dmgPath || !fs.existsSync(dmgPath)) {
+      this._isInstalling = false;
+      throw new Error('DMG 安装包不存在');
+    }
 
-        let targetAppPath = '/Applications/MAO Chat.app';
-        const execPath = process.execPath;
-        const appMatch = execPath.match(/^(.+?\.app)\/Contents\/MacOS\//);
-        if (appMatch && fs.existsSync(appMatch[1])) {
-          targetAppPath = appMatch[1];
-        }
+    const targetAppPath = resolveMacTargetAppPath(process.execPath);
+    const targetParent = path.dirname(targetAppPath);
+    const targetBase = path.basename(targetAppPath);
+    const stamp = `${Date.now()}-${process.pid}`;
+    const stagingAppPath = path.join(targetParent, `.${targetBase}.staging.${stamp}`);
+    const backupAppPath = path.join(targetParent, `.${targetBase}.backup.${stamp}`);
 
-        const currentPid = process.pid;
-        const scriptContent = `#!/bin/bash
-exec > /tmp/mao_auto_updater.log 2>&1
-echo "=== MAO Chat Auto-Update started at $(date) ==="
-echo "Target app: ${targetAppPath}"
-echo "DMG path: ${dmgPath}"
+    let mountDir = null;
+    try {
+      // If the app directory is not writable (e.g. non-admin / read-only mount),
+      // let Finder open the DMG so the user can drag-install with elevation.
+      fs.accessSync(targetParent, fs.constants.W_OK);
 
-COUNT=0
-while kill -0 ${currentPid} 2>/dev/null; do
-    sleep 0.2
-    COUNT=$((COUNT+1))
-    if [ $COUNT -gt 40 ]; then
-        kill -9 ${currentPid} 2>/dev/null
-        break
-    fi
-done
-echo "Old process exited."
+      mountDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mao_mount_'));
+      // Mount with -noverify -private BEFORE quitting: SHA-256 is already
+      // verified on download, -private keeps Spotlight/Finder off the image
+      // (~0.17s attach, ~0.09s detach), and copying before app.quit() ensures
+      // macOS loginwindow's ~1s post-exit coalition cleanup never aborts hdiutil/ditto.
+      await execFileAsync('hdiutil', [
+        'attach',
+        dmgPath,
+        '-nobrowse',
+        '-readonly',
+        '-noverify',
+        '-private',
+        '-mountpoint',
+        mountDir,
+        '-quiet',
+      ]);
 
-MOUNT_DIR=$(mktemp -d /tmp/mao_mount_XXXXXX)
-echo "Mounting DMG to $MOUNT_DIR..."
-if hdiutil attach "${dmgPath}" -nobrowse -readonly -mountpoint "$MOUNT_DIR" -quiet; then
-    SOURCE_APP="$MOUNT_DIR/MAO Chat.app"
-    if [ ! -d "$SOURCE_APP" ]; then
-        SOURCE_APP=$(find "$MOUNT_DIR" -maxdepth 1 -name "*.app" | head -n 1)
-    fi
-
-    if [ -d "$SOURCE_APP" ]; then
-        echo "Replacing $targetAppPath with $SOURCE_APP..."
-        rm -rf "${targetAppPath}"
-        ditto "$SOURCE_APP" "${targetAppPath}"
-        xattr -dr com.apple.quarantine "${targetAppPath}" 2>/dev/null || true
-
-        hdiutil detach "$MOUNT_DIR" -quiet -force 2>/dev/null || true
-        rm -rf "$MOUNT_DIR"
-        rm -f "${dmgPath}"
-
-        echo "Relaunching updated app..."
-        open -n -a "${targetAppPath}"
-        echo "Update succeeded!"
-        exit 0
-    fi
-fi
-
-echo "Silent update failed. Falling back to opening DMG in Finder..."
-hdiutil detach "$MOUNT_DIR" -quiet -force 2>/dev/null || true
-rm -rf "$MOUNT_DIR"
-open "${dmgPath}"
-`;
-
-        const scriptPath = path.join(app.getPath('temp'), `mao_updater_${Date.now()}.sh`);
-        fs.writeFileSync(scriptPath, scriptContent, { mode: 0o755 });
-
-        const child = spawn('/bin/bash', [scriptPath], {
-          detached: true,
-          stdio: 'ignore',
-        });
-        child.unref();
-
-        resolve();
-
-        setTimeout(() => {
-          app.quit();
-        }, 400);
-      } catch (err) {
-        console.warn('[UpdateManager] Silent update failed, fallback to openPath:', err);
-        this._isInstalling = false;
-        shell.openPath(this.downloadPath).then((errMsg) => {
-          if (errMsg) return reject(new Error(errMsg));
-          setTimeout(() => app.quit(), 500);
-          resolve();
-        });
+      const sourceApp = findAppBundleInDir(mountDir);
+      if (!sourceApp) {
+        throw new Error('DMG 中未找到应用包');
       }
-    });
+
+      fs.rmSync(stagingAppPath, { recursive: true, force: true });
+      await execFileAsync('ditto', [sourceApp, stagingAppPath]);
+      try {
+        await execFileAsync('xattr', ['-dr', 'com.apple.quarantine', stagingAppPath]);
+      } catch (_) {}
+
+      try {
+        await execFileAsync('hdiutil', ['detach', mountDir, '-quiet', '-force']);
+      } catch (_) {}
+      try {
+        fs.rmSync(mountDir, { recursive: true, force: true });
+      } catch (_) {}
+      mountDir = null;
+
+      const scriptContent = buildMacSwapScript({
+        currentPid: process.pid,
+        targetAppPath,
+        stagingAppPath,
+        backupAppPath,
+        dmgPath,
+      });
+
+      const scriptPath = path.join(app.getPath('temp'), `mao_updater_${Date.now()}.sh`);
+      fs.writeFileSync(scriptPath, scriptContent, { mode: 0o755 });
+
+      const child = childProcess.spawn('/bin/bash', [scriptPath], {
+        detached: true,
+        stdio: 'ignore',
+      });
+      child.unref();
+
+      setTimeout(() => {
+        app.quit();
+      }, 80);
+    } catch (err) {
+      console.warn('[UpdateManager] Silent macOS pre-stage failed, fallback to openPath:', err);
+      if (mountDir) {
+        try { await execFileAsync('hdiutil', ['detach', mountDir, '-quiet', '-force']); } catch (_) {}
+        try { fs.rmSync(mountDir, { recursive: true, force: true }); } catch (_) {}
+      }
+      try { fs.rmSync(stagingAppPath, { recursive: true, force: true }); } catch (_) {}
+      this._isInstalling = false;
+      const errMsg = await shell.openPath(dmgPath);
+      if (errMsg) {
+        throw new Error(errMsg);
+      }
+      setTimeout(() => app.quit(), 500);
+    }
   }
 
   /**
@@ -595,6 +727,7 @@ open "${dmgPath}"
           releaseNotes: r2Result.releaseNotes,
           url: r2Result.downloadUrl,
           size: r2Result.size,
+          sha256: r2Result.sha256 || null,
         };
         this._sendStatus({
           status: 'available',
@@ -633,6 +766,9 @@ open "${dmgPath}"
    * Check for updates with a delay (used at startup).
    */
   checkAfterDelay(delayMs = 5000) {
+    if (process.platform === 'darwin' && app.isPackaged) {
+      cleanupStaleUpdateArtifacts(resolveMacTargetAppPath(process.execPath), app.getPath('temp'));
+    }
     setTimeout(() => {
       this.checkForUpdates({ silent: true }).catch((err) => {
         console.warn('Startup update check failed:', err);
@@ -641,4 +777,12 @@ open "${dmgPath}"
   }
 }
 
-module.exports = { UpdateManager };
+module.exports = {
+  UpdateManager,
+  semverGt,
+  shellQuote,
+  findAppBundleInDir,
+  buildMacSwapScript,
+  resolveMacTargetAppPath,
+  cleanupStaleUpdateArtifacts,
+};
