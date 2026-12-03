@@ -339,7 +339,7 @@ class AudioHistory:
         before = self.buffer[
             max(0, wanted - self.offset):max(0, int(segment_start) - self.offset)
         ]
-        self.last_segment_end = int(segment_start) + pcm.size
+        self.last_segment_end = max(self.last_segment_end, int(segment_start) + pcm.size)
         return np.concatenate([before, pcm]) if before.size else pcm
 
     def slice(self, start, end):
@@ -596,6 +596,16 @@ class AsrEngine:
                 start = int(getattr(segment, "start", max(
                     0, getattr(self, "_pcm_cursor", 0) - samples.size,
                 )))
+                # If a live cap-split already emitted the prefix of this VAD
+                # utterance, trim the already-emitted samples so we never
+                # re-transcribe the same audio or emit backward timestamps.
+                if start < self._history.last_segment_end:
+                    overlap = self._history.last_segment_end - start
+                    if overlap >= samples.size:
+                        self._vad.pop()
+                        continue
+                    samples = samples[overlap:]
+                    start = self._history.last_segment_end
                 samples = self._history.with_preroll(start, samples)
                 self._utt_start_sample = max(
                     self._history.last_segment_end - samples.size, 0

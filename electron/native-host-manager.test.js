@@ -245,3 +245,165 @@ describe('resolveSidecarLaunch strict version matching (spec S2)', () => {
     expect(l.source).toBe('env');
   });
 });
+
+import os from 'os';
+import fs from 'fs';
+import {
+  DEFAULT_HF_ENDPOINT,
+  HF_MIRROR_ENDPOINT,
+  readCustomModelDir,
+  writeCustomModelDir,
+  resolveModelCacheDir,
+  normalizeHfEndpoint,
+  readCustomHfEndpoint,
+  writeCustomHfEndpoint,
+  resolveHfEndpoint,
+  writeRuntimeDiscovery,
+  readRuntimeDiscovery,
+  clearRuntimeDiscovery,
+} from './native-host-manager.js';
+
+describe('custom model cache directory config', () => {
+  let tmpDir;
+
+  beforeEach(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mao-model-dir-'));
+  });
+
+  afterEach(() => {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('defaults to userData/hf-cache when no config or env override exists', () => {
+    expect(readCustomModelDir(tmpDir)).toBeNull();
+    expect(resolveModelCacheDir({ envHfHome: '', userDataDir: tmpDir, customDir: null })).toEqual({
+      dir: path.join(tmpDir, 'hf-cache'),
+      defaultDir: path.join(tmpDir, 'hf-cache'),
+      isCustom: false,
+      envOverride: false,
+    });
+  });
+
+  it('persists and reads back a custom external drive path, then clears on reset', () => {
+    const extPath = '/Volumes/Damao/Large Models/mao-chat-hf-cache';
+    writeCustomModelDir(tmpDir, extPath);
+    expect(readCustomModelDir(tmpDir)).toBe(extPath);
+    expect(resolveModelCacheDir({ envHfHome: '', userDataDir: tmpDir, customDir: readCustomModelDir(tmpDir) })).toEqual({
+      dir: extPath,
+      defaultDir: path.join(tmpDir, 'hf-cache'),
+      isCustom: true,
+      envOverride: false,
+    });
+
+    writeCustomModelDir(tmpDir, null);
+    expect(readCustomModelDir(tmpDir)).toBeNull();
+  });
+
+  it('prioritizes explicit HF_HOME env override over custom config', () => {
+    expect(resolveModelCacheDir({
+      envHfHome: '/env/hf-home',
+      userDataDir: tmpDir,
+      customDir: '/Volumes/Damao/Large Models',
+    })).toEqual({
+      dir: '/env/hf-home',
+      defaultDir: path.join(tmpDir, 'hf-cache'),
+      isCustom: false,
+      envOverride: true,
+    });
+  });
+});
+
+describe('custom model download mirror config (HF_ENDPOINT)', () => {
+  let tmpDir;
+
+  beforeEach(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mao-model-mirror-'));
+  });
+
+  afterEach(() => {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('defaults to official huggingface.co when unset', () => {
+    expect(readCustomHfEndpoint(tmpDir)).toBeNull();
+    expect(resolveHfEndpoint({ envHfEndpoint: '', customEndpoint: null })).toEqual({
+      endpoint: DEFAULT_HF_ENDPOINT,
+      preset: 'official',
+      isCustom: false,
+      envOverride: false,
+    });
+  });
+
+  it('persists HF-Mirror preset and custom URL while preserving modelCacheDir', () => {
+    writeCustomModelDir(tmpDir, '/Volumes/Damao/hf-cache');
+    writeCustomHfEndpoint(tmpDir, 'https://hf-mirror.com/');
+    expect(readCustomHfEndpoint(tmpDir)).toBe(HF_MIRROR_ENDPOINT);
+    expect(readCustomModelDir(tmpDir)).toBe('/Volumes/Damao/hf-cache');
+    expect(resolveHfEndpoint({ envHfEndpoint: '', customEndpoint: readCustomHfEndpoint(tmpDir) })).toEqual({
+      endpoint: HF_MIRROR_ENDPOINT,
+      preset: 'hf-mirror',
+      isCustom: true,
+      envOverride: false,
+    });
+
+    writeCustomHfEndpoint(tmpDir, 'https://mirror.example.com/hf/');
+    expect(readCustomHfEndpoint(tmpDir)).toBe('https://mirror.example.com/hf');
+    expect(resolveHfEndpoint({ envHfEndpoint: '', customEndpoint: readCustomHfEndpoint(tmpDir) })).toEqual({
+      endpoint: 'https://mirror.example.com/hf',
+      preset: 'custom',
+      isCustom: true,
+      envOverride: false,
+    });
+
+    // Resetting to official or empty clears hfEndpoint without touching modelCacheDir
+    writeCustomHfEndpoint(tmpDir, DEFAULT_HF_ENDPOINT);
+    expect(readCustomHfEndpoint(tmpDir)).toBeNull();
+    expect(readCustomModelDir(tmpDir)).toBe('/Volumes/Damao/hf-cache');
+  });
+
+  it('rejects malformed or non-http mirror URLs', () => {
+    expect(() => normalizeHfEndpoint('not-a-url')).toThrow(/Invalid mirror URL/);
+    expect(() => normalizeHfEndpoint('ftp://mirror.example.com')).toThrow(/Invalid mirror URL/);
+  });
+
+  it('prioritizes HF_ENDPOINT env override over custom config', () => {
+    expect(resolveHfEndpoint({
+      envHfEndpoint: 'https://hf-mirror.com/',
+      customEndpoint: 'https://mirror.example.com',
+    })).toEqual({
+      endpoint: HF_MIRROR_ENDPOINT,
+      preset: 'hf-mirror',
+      isCustom: false,
+      envOverride: true,
+    });
+  });
+});
+
+describe('runtime.json port discovery', () => {
+  let tmpDir;
+
+  beforeEach(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mao-runtime-disc-'));
+  });
+
+  afterEach(() => {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('writes, reads, and clears discovery only when pid matches', () => {
+    expect(readRuntimeDiscovery(tmpDir)).toBeNull();
+    writeRuntimeDiscovery(tmpDir, { port: 54321, pid: 1001, source: 'embedded' });
+    const info = readRuntimeDiscovery(tmpDir);
+    expect(info?.port).toBe(54321);
+    expect(info?.pid).toBe(1001);
+    expect(info?.source).toBe('embedded');
+
+    // Mismatched PID must not delete a newer runtime's discovery file
+    clearRuntimeDiscovery(tmpDir, 9999);
+    expect(readRuntimeDiscovery(tmpDir)?.port).toBe(54321);
+
+    // Matching PID cleans it up
+    clearRuntimeDiscovery(tmpDir, 1001);
+    expect(readRuntimeDiscovery(tmpDir)).toBeNull();
+  });
+});

@@ -662,6 +662,8 @@ _OMNIVOICE_INT4 = os.environ.get("SOKUJI_OMNIVOICE_INT4_REPO", "jiangzhuo9357/om
 # same qwen3-tts / moss cards. Env-overridable like the ONNX repos above.
 _MOSS_NANO_MLX_REPO = os.environ.get(
     "SOKUJI_MOSS_TTS_NANO_MLX_REPO", "mlx-community/MOSS-TTS-Nano-100M")
+_MOSS_8B_MLX_REPO = os.environ.get(
+    "SOKUJI_MOSS_TTS_8B_MLX_REPO", "mlx-community/MOSS-TTS-8B-8bit")
 _QWEN3_TTS_06B_MLX_REPO = os.environ.get(
     "SOKUJI_QWEN3_TTS_06B_MLX_REPO", "mlx-community/Qwen3-TTS-12Hz-0.6B-CustomVoice-8bit")
 _QWEN3_TTS_17B_MLX_REPO = os.environ.get(
@@ -712,6 +714,15 @@ TTS_MODELS: list[TtsModel] = [
              repos=(_MOSS_NANO_LM_REPO, _MOSS_NANO_TOK_REPO),
              clones=True, streaming=True, named_voices=True, sample_rate=48000,
              recommended=True, sort_order=0, size_bytes=763206064),
+    TtsModel("moss-tts-8b", "MOSS-TTS 8B (旗舰克隆 · MLX 8-bit)",
+             ("zh", "en", "ja", "ko", "de", "fr", "es", "pt", "it", "ru",
+              "ar", "pl", "cs", "da", "sv", "el", "tr", "hu", "fa", "nl"),
+             (Deployment("mlx_audio_tts", "gpu-metal", "8bit", _MOSS_8B_MLX_REPO, 1.0,
+                         platforms=("macos",), requires_apple_silicon=True,
+                         est_bytes=10_500_000_000),),
+             repos=(_MOSS_8B_MLX_REPO,),
+             clones=True, streaming=False, named_voices=False, sample_rate=24000,
+             recommended=False, sort_order=1, size_bytes=10_500_000_000),
     TtsModel("supertonic-3", "Supertonic 3", SUPERTONIC_LANGS,
              (Deployment("supertonic", "gpu-cuda", "fp32", "Supertone/supertonic-3", 1.0),
               Deployment("supertonic", "gpu-dml", "fp32", "Supertone/supertonic-3", 1.0,

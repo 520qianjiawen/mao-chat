@@ -291,3 +291,160 @@ def test_resolve_tts_has_no_mlx_row_on_linux(monkeypatch):
     plans = accel.resolve_tts("moss-tts-nano", machine=m)
     assert all(p.backend != "mlx_audio_tts" for p in plans)
     assert plans[-1].tier == "cpu"
+
+
+def test_qwen3_custom_voice_rejects_reference_clip_clearly(monkeypatch):
+    class _QwenCustom(_StubModel):
+        config = types.SimpleNamespace(tts_model_type="custom_voice")
+
+    model = _QwenCustom(speakers=["vivian", "ryan"])
+    _install_mlx(monkeypatch, lambda repo: model)
+    b = backends.make_backend("mlx_audio_tts")
+    b.load("mlx-community/Qwen3-TTS-12Hz-0.6B-CustomVoice-8bit", "metal", "fp32")
+    b.set_voice(np.zeros(1600, np.float32), 24000, ref_text="hello world")
+    with pytest.raises(RuntimeError, match="CustomVoice"):
+        b.generate("test", 1.0)
+    b.unload()
+
+
+def test_qwen3_base_routes_reference_clip_to_ref_audio_and_ref_text(monkeypatch):
+    class _QwenBase(_StubModel):
+        config = types.SimpleNamespace(tts_model_type="base")
+
+        def generate(self, text, voice=None, ref_audio=None, ref_text=None, speed=1.0, **extra):
+            self.calls.append({
+                "text": text, "voice": voice, "ref_audio": ref_audio,
+                "ref_text": ref_text, "speed": speed, **extra,
+            })
+            yield _StubChunk(np.array([0.2, 0.4], dtype=np.float32))
+
+    model = _QwenBase(speakers=[])
+    _install_mlx(monkeypatch, lambda repo: model)
+    b = backends.make_backend("mlx_audio_tts")
+    b.load("mlx-community/Qwen3-TTS-12Hz-0.6B-Base-8bit", "metal", "fp32")
+    b.set_voice(np.zeros(1600, np.float32), 24000, ref_text="welcome to our line")
+    b.generate("hello", 1.0)
+    call = model.calls[0]
+    assert call["voice"] is None
+    assert call["ref_audio"] == b._ref_path
+    assert call["ref_text"] == "welcome to our line"
+    b.unload()
+
+
+def test_extract_samples_downmixes_stereo_instead_of_interleaving():
+    from sokuji_sidecar import mlx_tts
+
+    # MOSS-Audio-Tokenizer-Nano returns stereo (samples, 2)
+    stereo_last = np.array([[0.2, 0.4], [0.6, 0.8], [-0.2, 0.2], [0.0, 0.0]], dtype=np.float32)
+    out = mlx_tts._extract_samples(_StubChunk(stereo_last))
+    assert out.shape == (4,)
+    assert np.allclose(out, [0.3, 0.7, 0.0, 0.0])
+
+    # Channels-first (2, samples) also downmixes cleanly
+    stereo_first = np.array([[0.2, 0.6, -0.2, 0.0], [0.4, 0.8, 0.2, 0.0]], dtype=np.float32)
+    out2 = mlx_tts._extract_samples(_StubChunk(stereo_first))
+    assert out2.shape == (4,)
+    assert np.allclose(out2, [0.3, 0.7, 0.0, 0.0])
+
+
+def test_moss_8b_flagship_clones_with_ref_audio_and_skips_nano_codes(monkeypatch):
+    class _StubMoss8B(_StubModel):
+        model_type = "moss_tts_delay"
+
+        def __init__(self):
+            super().__init__(speakers=[])
+
+        def generate(self, text, ref_audio=None, prompt_audio_codes=None, speed=1.0, **extra):
+            self.calls.append({
+                "text": text, "ref_audio": ref_audio,
+                "prompt_audio_codes": prompt_audio_codes, "speed": speed, **extra,
+            })
+            yield _StubChunk(np.array([0.1, 0.2], dtype=np.float32))
+
+    model = _StubMoss8B()
+    _install_mlx(monkeypatch, lambda repo: model)
+    b = backends.make_backend("mlx_audio_tts")
+    b.load("mlx-community/MOSS-TTS-8B-8bit", "metal", "8bit")
+    assert b._clone_mode is True
+    assert b._requires_nano_codes is False
+
+    # Without reference clip: generates cleanly without loading Nano 16-VQ codes
+    b.generate("hello flagship", 1.0)
+    assert model.calls[0]["ref_audio"] is None
+    assert model.calls[0]["prompt_audio_codes"] is None
+
+    # With reference clip (Caleb): passes ref_audio path
+    b.set_voice(np.zeros(2400, np.float32), 24000)
+    b.generate("hello caleb", 1.0)
+    assert model.calls[1]["ref_audio"] == b._ref_path
+    assert model.calls[1]["prompt_audio_codes"] is None
+    b.unload()
+
+
+def test_wsola_time_stretch_preserves_pitch_and_scales_duration():
+    from sokuji_sidecar import mlx_tts
+
+    sr = 24000
+    t = np.arange(sr * 2, dtype=np.float32) / sr  # 2.0s 220Hz sine
+    tone = (0.5 * np.sin(2 * np.pi * 220.0 * t)).astype(np.float32)
+
+    faster = mlx_tts._time_stretch_wsola(tone, 1.25, sr)
+    assert faster.dtype == np.float32
+    # 2.0s at 1.25x -> ~1.6s (within 5% tolerance)
+    assert abs((faster.size / sr) - 1.6) < 0.08
+    # Dominant frequency stays at ~220Hz (pitch preserved, not chipmunked to 275Hz)
+    spectrum = np.abs(np.fft.rfft(faster))
+    freqs = np.fft.rfftfreq(faster.size, d=1.0 / sr)
+    peak_hz = freqs[int(np.argmax(spectrum))]
+    assert abs(peak_hz - 220.0) < 8.0
+
+    slower = mlx_tts._time_stretch_wsola(tone, 0.8, sr)
+    assert abs((slower.size / sr) - 2.5) < 0.12
+
+
+def test_trim_excess_silence_preserves_sentence_pauses_and_caps_dead_air():
+    from sokuji_sidecar import mlx_tts
+
+    sr = 24000
+    t = np.arange(int(sr * 0.5), dtype=np.float32) / sr
+    speech = (0.4 * np.sin(2 * np.pi * 300.0 * t)).astype(np.float32)
+
+    # Normal 450ms period pause must be preserved untouched
+    normal_gap = np.zeros(int(sr * 0.45), dtype=np.float32)
+    clip_normal = np.concatenate([speech, normal_gap, speech])
+    kept = mlx_tts._trim_excess_silence(clip_normal, sr, speed=1.2)
+    assert kept.size == clip_normal.size
+
+    # Abnormally long 1.2s dead-air gap gets capped to ~550ms
+    dead_air = np.zeros(int(sr * 1.2), dtype=np.float32)
+    clip_long = np.concatenate([speech, dead_air, speech])  # 2.2s total
+    trimmed = mlx_tts._trim_excess_silence(clip_long, sr, speed=1.2)
+    assert trimmed.dtype == np.float32
+    assert trimmed.size < int(sr * 1.65)
+    assert trimmed.size > int(sr * 1.45)
+
+
+def test_moss_8b_generate_applies_speed_postprocess(monkeypatch):
+    sr = 24000
+    t = np.arange(sr * 2, dtype=np.float32) / sr
+    tone = (0.4 * np.sin(2 * np.pi * 180.0 * t)).astype(np.float32)
+
+    class _StubMoss8BLong(_StubModel):
+        model_type = "moss_tts_delay"
+
+        def __init__(self):
+            super().__init__(speakers=[])
+
+        def generate(self, text, ref_audio=None, **extra):
+            self.calls.append({"text": text, "ref_audio": ref_audio, **extra})
+            yield _StubChunk(tone)
+
+    _install_mlx(monkeypatch, lambda repo: _StubMoss8BLong())
+    b = backends.make_backend("mlx_audio_tts")
+    b.load("mlx-community/MOSS-TTS-8B-8bit", "metal", "8bit")
+
+    normal, _ = b.generate("test", 1.0)
+    fast, _ = b.generate("test", 1.25)
+    assert abs((normal.size / sr) - 2.0) < 0.05
+    assert abs((fast.size / sr) - 1.6) < 0.08
+    b.unload()

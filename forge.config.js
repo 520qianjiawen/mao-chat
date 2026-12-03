@@ -56,23 +56,25 @@ module.exports = {
         return false;
       }
       if (filePath.startsWith('/build')) {
-        // WASM runtime dirs are INCLUDED (workers need importScripts / wasmPaths):
-        //   sherpa-onnx-asr, sherpa-onnx-asr-stream, sherpa-onnx-tts, ort, vad, piper-plus
-        // Model data dirs are EXCLUDED (downloaded at runtime via CDN + IndexedDB):
-        //   sherpa-onnx-asr-sensevoice, opus-mt-*, sherpa-onnx-tts-piper-*, etc.
+        // Desktop uses the native sidecar (LOCAL_NATIVE) instead of browser-WASM
+        // LOCAL_INFERENCE. Only keep the WASM assets still used on Electron:
+        //   - gtcrn (AI microphone noise suppression)
+        //   - vad (Silero VAD for Zoom AI cascade)
+        //   - ort jsep runtime (loaded by gtcrn-worker & zoom-vad.worker in Chromium)
         if (filePath.startsWith('/build/wasm')) {
           // Must include the /build/wasm directory itself so its children are traversed
           if (filePath === '/build/wasm') return false;
+          if (filePath === '/build/wasm/ort') return false;
+          const keptOrtFiles = new Set([
+            '/build/wasm/ort/ort-wasm-simd-threaded.jsep.wasm',
+            '/build/wasm/ort/ort-wasm-simd-threaded.jsep.mjs',
+            '/build/wasm/ort/ort-wasm-simd-threaded.mjs',
+          ]);
+          if (keptOrtFiles.has(filePath)) return false;
           const wasmRuntimeDirs = [
-            '/build/wasm/sherpa-onnx-asr',
-            '/build/wasm/sherpa-onnx-asr-stream',
-            '/build/wasm/sherpa-onnx-tts',
-            '/build/wasm/ort',
             '/build/wasm/vad',
-            '/build/wasm/piper-plus',
             '/build/wasm/gtcrn',
           ];
-          // Keep runtime dirs and their contents, exclude everything else
           if (wasmRuntimeDirs.some(dir => filePath === dir || filePath.startsWith(dir + '/'))) return false;
           return true;
         }

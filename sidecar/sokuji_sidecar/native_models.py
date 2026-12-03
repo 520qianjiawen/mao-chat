@@ -530,21 +530,43 @@ def _make_progress_tqdm(on_bytes):
     return _ProgressTqdm
 
 
+_OFFICIAL_HF_ENDPOINT = "https://huggingface.co"
+
+
+def _using_mirror_endpoint() -> bool:
+    ep = (os.environ.get("HF_ENDPOINT") or "").strip().rstrip("/").lower()
+    return bool(ep) and ep != _OFFICIAL_HF_ENDPOINT
+
+
 def _hf_download_file(hf_download_fn, repo, fname, on_bytes):
     """Invoke hf_hub_download with tqdm_class when supported (skipping it for
-    2-arg test stubs that don't accept keyword arguments)."""
+    2-arg test stubs that don't accept keyword arguments).
+
+    When a non-official HF_ENDPOINT mirror is configured (e.g. hf-mirror.com)
+    and fails (for example, a 308 redirect to huggingface.co on overseas/VPN IPs
+    or a missing community repo on the mirror), automatically fall back once to
+    the official Hugging Face endpoint.
+    """
     import inspect
+    accepts_tqdm = False
+    accepts_endpoint = False
     try:
         sig = inspect.signature(hf_download_fn)
-        accepts_tqdm = (
-            "tqdm_class" in sig.parameters
-            or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
-        )
+        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        accepts_tqdm = "tqdm_class" in sig.parameters or has_varkw
+        accepts_endpoint = "endpoint" in sig.parameters or has_varkw
     except (TypeError, ValueError):
-        accepts_tqdm = False
-    if accepts_tqdm:
-        return hf_download_fn(repo, fname, tqdm_class=_make_progress_tqdm(on_bytes))
-    return hf_download_fn(repo, fname)
+        pass
+
+    kwargs = {"tqdm_class": _make_progress_tqdm(on_bytes)} if accepts_tqdm else {}
+    try:
+        return hf_download_fn(repo, fname, **kwargs)
+    except Exception:
+        if accepts_endpoint and _using_mirror_endpoint():
+            fallback_kwargs = dict(kwargs)
+            fallback_kwargs["endpoint"] = _OFFICIAL_HF_ENDPOINT
+            return hf_download_fn(repo, fname, **fallback_kwargs)
+        raise
 
 
 def _incomplete_bytes(repo):
@@ -637,13 +659,20 @@ async def download(model_id, send, should_cancel=None, repo=None):
     cancelled = (lambda: bool(should_cancel and should_cancel()))
     specs = download_specs(model_id, repo)
     api = HfApi()
+    fallback_api = None
     ignore = set(specs.get("ignore", []))
     files = []
     for r in specs["repos"]:  # `r`, not `repo`, so the variant `repo` param is not shadowed
         try:
             files.extend((r, f) for f in api.list_repo_files(r) if not _ignored(f, ignore))
         except Exception:
-            pass
+            if _using_mirror_endpoint():
+                try:
+                    if fallback_api is None:
+                        fallback_api = HfApi(endpoint=_OFFICIAL_HF_ENDPOINT)
+                    files.extend((r, f) for f in fallback_api.list_repo_files(r) if not _ignored(f, ignore))
+                except Exception:
+                    pass
     # Files-shaped specs (GGUF/Opus cards) name their exact (repo, filename) pairs
     # statically — no listing round-trip needed. Merged into the same `files` work
     # list so the no-op guard and progress `total` below count them for free.

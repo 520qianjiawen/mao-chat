@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { ChevronDown, ChevronRight, Download, CheckCircle, Cloud, Star, Zap, Trash2, X, AlertTriangle, CircleHelp, Ban } from 'lucide-react';
+import { ChevronDown, ChevronRight, Download, CheckCircle, Cloud, Star, Zap, Trash2, X, AlertTriangle, CircleHelp, Ban, FolderOpen, RotateCcw, Globe } from 'lucide-react';
 import Tooltip from '../../Tooltip/Tooltip';
 import { useLocalNativeSettings, useUpdateLocalNative, type LocalNativeSettings } from '../../../stores/settingsStore';
 import {
@@ -509,6 +509,39 @@ export const NativeModelManagementSection: React.FC<{ isSessionActive?: boolean 
   const refreshCatalog = useNativeModelStore((s) => s.refreshCatalog);
   const rememberModels = useNativeModelStore((s) => s.rememberModels);
   const deleteModel = useNativeModelStore((s) => s.deleteModel);
+  const modelDir = useNativeModelStore((s) => s.modelDir);
+  const modelDirIsCustom = useNativeModelStore((s) => s.modelDirIsCustom);
+  const modelDirEnvOverride = useNativeModelStore((s) => s.modelDirEnvOverride);
+  const modelDirSwitching = useNativeModelStore((s) => s.modelDirSwitching);
+  const modelDirError = useNativeModelStore((s) => s.modelDirError);
+  const refreshModelDir = useNativeModelStore((s) => s.refreshModelDir);
+  const selectModelDir = useNativeModelStore((s) => s.selectModelDir);
+  const resetModelDir = useNativeModelStore((s) => s.resetModelDir);
+  const modelMirrorEndpoint = useNativeModelStore((s) => s.modelMirrorEndpoint);
+  const modelMirrorPreset = useNativeModelStore((s) => s.modelMirrorPreset);
+  const modelMirrorEnvOverride = useNativeModelStore((s) => s.modelMirrorEnvOverride);
+  const modelMirrorSwitching = useNativeModelStore((s) => s.modelMirrorSwitching);
+  const modelMirrorError = useNativeModelStore((s) => s.modelMirrorError);
+  const refreshModelMirror = useNativeModelStore((s) => s.refreshModelMirror);
+  const setModelMirror = useNativeModelStore((s) => s.setModelMirror);
+
+  const [showCustomMirror, setShowCustomMirror] = useState(false);
+  const [customMirrorInput, setCustomMirrorInput] = useState('');
+
+  useEffect(() => {
+    void refreshModelDir?.();
+    void refreshModelMirror?.();
+  }, [refreshModelDir, refreshModelMirror]);
+
+  useEffect(() => {
+    if (modelMirrorPreset === 'custom' && modelMirrorEndpoint) {
+      setShowCustomMirror(true);
+      setCustomMirrorInput(modelMirrorEndpoint);
+    }
+  }, [modelMirrorPreset, modelMirrorEndpoint]);
+
+  const anyDownloading = Object.values(statuses).some((st) => st === 'downloading');
+  const mirrorBusy = isSessionActive || anyDownloading || modelMirrorSwitching || modelDirSwitching || modelMirrorEnvOverride;
 
   const [showAllAsr, setShowAllAsr] = useState(false);
 
@@ -907,6 +940,162 @@ export const NativeModelManagementSection: React.FC<{ isSessionActive?: boolean 
           </div>
         )}
       </ModelGroup>
+
+      {modelMirrorEndpoint && (
+        <div className="model-management__dir" data-testid="model-download-source">
+          <div className="model-management__dir-header">
+            <Globe size={13} />
+            <span>{t('models.downloadSource', 'Model download source')}</span>
+            {modelMirrorPreset === 'hf-mirror' && !modelMirrorEnvOverride && (
+              <span className="model-management__dir-badge">{t('models.downloadSourceBadgeMirror', 'China Mirror')}</span>
+            )}
+            {modelMirrorPreset === 'custom' && !modelMirrorEnvOverride && (
+              <span className="model-management__dir-badge">{t('models.downloadSourceBadgeCustom', 'Custom')}</span>
+            )}
+            {modelMirrorEnvOverride && (
+              <span className="model-management__dir-badge">HF_ENDPOINT</span>
+            )}
+          </div>
+          <div className="model-management__dir-path" title={modelMirrorEndpoint}>
+            {modelMirrorEndpoint}
+          </div>
+          <div className="model-management__dir-actions">
+            <button
+              type="button"
+              className={`model-management__dir-btn${modelMirrorPreset === 'official' && !showCustomMirror ? ' model-management__dir-btn--primary' : ''}`}
+              disabled={mirrorBusy}
+              onClick={() => {
+                setShowCustomMirror(false);
+                if (modelMirrorPreset !== 'official') void setModelMirror('');
+              }}
+            >
+              <span>{t('models.downloadSourceOfficial', 'Hugging Face Official')}</span>
+            </button>
+            <button
+              type="button"
+              className={`model-management__dir-btn${modelMirrorPreset === 'hf-mirror' && !showCustomMirror ? ' model-management__dir-btn--primary' : ''}`}
+              disabled={mirrorBusy}
+              onClick={() => {
+                setShowCustomMirror(false);
+                if (modelMirrorPreset !== 'hf-mirror') void setModelMirror('https://hf-mirror.com');
+              }}
+            >
+              <span>{t('models.downloadSourceHfMirror', 'HF-Mirror (China)')}</span>
+            </button>
+            <button
+              type="button"
+              className={`model-management__dir-btn${showCustomMirror || modelMirrorPreset === 'custom' ? ' model-management__dir-btn--primary' : ''}`}
+              disabled={mirrorBusy}
+              onClick={() => {
+                setShowCustomMirror(true);
+                if (!customMirrorInput && modelMirrorPreset === 'custom') {
+                  setCustomMirrorInput(modelMirrorEndpoint);
+                }
+              }}
+            >
+              <span>{t('models.downloadSourceCustom', 'Custom mirror')}</span>
+            </button>
+          </div>
+          {showCustomMirror && !modelMirrorEnvOverride && (
+            <div className="model-management__dir-input-row">
+              <input
+                type="url"
+                className="model-management__dir-input"
+                value={customMirrorInput}
+                disabled={mirrorBusy}
+                placeholder={t('models.downloadSourcePlaceholder', 'https://hf-mirror.com')}
+                onChange={(e) => setCustomMirrorInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && customMirrorInput.trim()) {
+                    void setModelMirror(customMirrorInput.trim());
+                  }
+                }}
+              />
+              <button
+                type="button"
+                className="model-management__dir-btn model-management__dir-btn--primary"
+                disabled={mirrorBusy || !customMirrorInput.trim()}
+                onClick={() => void setModelMirror(customMirrorInput.trim())}
+              >
+                <span>{t('models.downloadSourceApply', 'Apply')}</span>
+              </button>
+            </div>
+          )}
+          <div className="model-management__dir-hint">
+            {modelMirrorSwitching
+              ? t('models.downloadSourceSwitching', 'Switching download source & restarting engine…')
+              : modelMirrorEnvOverride
+                ? t('models.downloadSourceEnvHint', 'Overridden by the HF_ENDPOINT environment variable.')
+                : t('models.downloadSourceHint', 'HF-Mirror accelerates downloads in mainland China; automatically falls back to official Hugging Face if unreachable. Switching restarts the local engine.')}
+          </div>
+          {modelMirrorError && (
+            <div className="model-management__dir-error">{modelMirrorError}</div>
+          )}
+        </div>
+      )}
+
+      {modelDir && (
+        <div className="model-management__dir" data-testid="model-storage-dir">
+          <div className="model-management__dir-header">
+            <FolderOpen size={13} />
+            <span>{t('models.storagePath', 'Model storage folder')}</span>
+            {modelDirIsCustom && !modelDirEnvOverride && (
+              <span className="model-management__dir-badge">{t('models.storagePathCustom', 'Custom')}</span>
+            )}
+            {modelDirEnvOverride && (
+              <span className="model-management__dir-badge">HF_HOME</span>
+            )}
+          </div>
+          <div className="model-management__dir-path" title={modelDir}>
+            {modelDir}
+          </div>
+          <div className="model-management__dir-actions">
+            <button
+              type="button"
+              className="model-management__dir-btn model-management__dir-btn--primary"
+              disabled={isSessionActive || modelDirSwitching || modelDirEnvOverride}
+              onClick={() => void selectModelDir()}
+            >
+              <FolderOpen size={12} />
+              <span>
+                {modelDirSwitching
+                  ? t('models.storagePathSwitching', 'Switching & restarting…')
+                  : t('models.storagePathSelect', 'Choose folder')}
+              </span>
+            </button>
+            <button
+              type="button"
+              className="model-management__dir-btn"
+              disabled={!modelDir}
+              onClick={() => {
+                const e = (window as unknown as { electron?: { invoke(c: string, d?: unknown): Promise<unknown> } }).electron;
+                void e?.invoke('open-directory', modelDir);
+              }}
+            >
+              <span>{t('models.storagePathOpen', 'Open')}</span>
+            </button>
+            {modelDirIsCustom && !modelDirEnvOverride && (
+              <button
+                type="button"
+                className="model-management__dir-btn"
+                disabled={isSessionActive || modelDirSwitching}
+                onClick={() => void resetModelDir()}
+              >
+                <RotateCcw size={12} />
+                <span>{t('models.storagePathReset', 'Reset to default')}</span>
+              </button>
+            )}
+          </div>
+          <div className="model-management__dir-hint">
+            {modelDirEnvOverride
+              ? t('models.storagePathEnvHint', 'Overridden by the HF_HOME environment variable.')
+              : t('models.storagePathHint', 'Supports external drives. Switching restarts the local engine without moving existing model files.')}
+          </div>
+          {modelDirError && (
+            <div className="model-management__dir-error">{modelDirError}</div>
+          )}
+        </div>
+      )}
 
       <ModelStorageFooter
         usedMb={usedMb}

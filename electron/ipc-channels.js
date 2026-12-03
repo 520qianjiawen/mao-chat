@@ -76,6 +76,11 @@ export const INVOKE_CHANNELS = [
   'native-host:start',
   'native-host:stop',
   'native-host:status',
+  'native-host:get-model-dir',
+  'native-host:select-model-dir',
+  'native-host:reset-model-dir',
+  'native-host:get-model-mirror',
+  'native-host:set-model-mirror',
   // Self-contained sidecar bundle install/status
   'sidecar-bundle:status',
   'sidecar-bundle:install',

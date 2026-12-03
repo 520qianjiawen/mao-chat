@@ -1148,3 +1148,24 @@ def test_model_status_tts_repo_override_keeps_specific_variant_semantics(monkeyp
                         lambda specs: all(r in cached for r in specs["repos"]))
     assert native_models.model_status("fake-tts", repo="org/fake-bf16") == "absent"
     assert native_models.model_status("fake-tts", repo="org/fake-int8") == "ready"
+
+
+def test_hf_download_file_falls_back_to_official_endpoint_when_mirror_fails(monkeypatch):
+    """When a non-official HF_ENDPOINT mirror (e.g. hf-mirror.com) fails
+    (such as a 308 redirect on VPN/overseas IPs or a missing community repo),
+    _hf_download_file must retry once against official https://huggingface.co."""
+    monkeypatch.setenv("HF_ENDPOINT", "https://hf-mirror.com")
+    calls = []
+
+    def fake_download(repo, fname, tqdm_class=None, endpoint=None):
+        calls.append((repo, fname, endpoint))
+        if endpoint is None:
+            raise RuntimeError("mirror 308 redirect")
+        return "/cache/config.json"
+
+    out = native_models._hf_download_file(fake_download, "org/model", "config.json", lambda _n: None)
+    assert out == "/cache/config.json"
+    assert calls == [
+        ("org/model", "config.json", None),
+        ("org/model", "config.json", native_models._OFFICIAL_HF_ENDPOINT),
+    ]

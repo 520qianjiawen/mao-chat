@@ -29,17 +29,170 @@ def _extract_samples(chunk) -> np.ndarray:
 
     mlx-audio's generate() yields GenerationResult-like objects; across releases
     the audio payload has appeared under `.audio` (an mlx array), with `.samples`
-    / `.wav` as aliases, and the object is sometimes the raw array itself. This
-    single function is the seam to fix if the real attribute name — or the
-    mlx->numpy conversion (a live mlx array may need mx.eval()/np.array()) —
-    differs on Apple hardware. See the deferred mac checklist."""
+    / `.wav` as aliases, and the object is sometimes the raw array itself.
+    Multi-channel outputs (e.g. MOSS-Audio-Tokenizer-Nano returns stereo
+    `(samples, 2)`) MUST be downmixed to mono rather than flattened with
+    `reshape(-1)`, which would interleave L/R samples at half speed.
+    """
     data = chunk
     for attr in ("audio", "samples", "wav"):
         val = getattr(chunk, attr, None)
         if val is not None:
             data = val
             break
-    return np.asarray(data, dtype=np.float32).reshape(-1)
+    arr = np.asarray(data, dtype=np.float32)
+    if arr.ndim == 2:
+        if arr.shape[1] <= 8 and arr.shape[1] < arr.shape[0]:
+            arr = arr.mean(axis=1)
+        elif arr.shape[0] <= 8:
+            arr = arr.mean(axis=0)
+    return arr.reshape(-1)
+
+
+def _trim_excess_silence(
+    samples: np.ndarray,
+    sample_rate: int,
+    speed: float = 1.0,
+    rms_threshold: float = 0.008,
+) -> np.ndarray:
+    """Cap only abnormally long dead-air gaps (>750ms) while preserving natural
+    sentence pauses (periods/commas).
+
+    WSOLA already scales normal pauses proportionally by 1/speed, so normal
+    250-650ms sentence breaks must stay intact — compressing them before WSOLA
+    would double-shrink pauses and make sentences run together without breath.
+    """
+    del speed  # Let WSOLA scale normal pauses proportionally instead of double-shrinking.
+    wav = np.asarray(samples, dtype=np.float32).reshape(-1)
+    n = wav.size
+    frame_len = max(1, int(round(sample_rate * 0.010)))  # 10ms frames
+    if n < frame_len * 10:
+        return wav
+
+    max_pause_ms = 750.0
+    keep_pause_ms = 550.0
+    max_pause_frames = max(2, int(round(max_pause_ms / 10.0)))
+    keep_half_samples = max(frame_len, int(round((keep_pause_ms * 0.5) * sample_rate / 1000.0)))
+    fade_samples = min(keep_half_samples // 2, max(1, int(round(sample_rate * 0.012))))
+
+    num_frames = n // frame_len
+    frames = wav[: num_frames * frame_len].reshape(num_frames, frame_len)
+    rms = np.sqrt(np.mean(frames * frames, axis=1))
+    silent = rms < rms_threshold
+
+    # Find contiguous silent runs.
+    out_parts: list[np.ndarray] = []
+    cursor = 0
+    i = 0
+    while i < num_frames:
+        if not silent[i]:
+            i += 1
+            continue
+        j = i
+        while j < num_frames and silent[j]:
+            j += 1
+        run_len = j - i
+        if run_len > max_pause_frames:
+            seg_start = i * frame_len
+            seg_end = j * frame_len
+            is_leading = i == 0
+            is_trailing = j == num_frames
+            if is_leading:
+                pad = min(seg_end - seg_start, int(round(sample_rate * 0.040)))
+                cursor = seg_end - pad
+            elif is_trailing:
+                pad = min(seg_end - seg_start, int(round(sample_rate * 0.060)))
+                out_parts.append(wav[cursor : seg_start + pad])
+                cursor = n
+            else:
+                left_end = seg_start + keep_half_samples
+                right_start = seg_end - keep_half_samples
+                if left_end < right_start:
+                    out_parts.append(wav[cursor : left_end - fade_samples])
+                    # Smooth crossfade across the splice to avoid clicks.
+                    fade_out = np.linspace(1.0, 0.0, fade_samples, dtype=np.float32)
+                    fade_in = 1.0 - fade_out
+                    blended = (
+                        wav[left_end - fade_samples : left_end] * fade_out
+                        + wav[right_start : right_start + fade_samples] * fade_in
+                    )
+                    out_parts.append(blended)
+                    cursor = right_start + fade_samples
+        i = j
+
+    if cursor < n:
+        out_parts.append(wav[cursor:])
+    if not out_parts:
+        return wav
+    return np.concatenate(out_parts).astype(np.float32, copy=False)
+
+
+def _time_stretch_wsola(
+    samples: np.ndarray,
+    speed: float,
+    sample_rate: int,
+) -> np.ndarray:
+    """Pitch-preserving WSOLA time-stretching for mono float32 speech.
+
+    Used when the underlying MLX model (e.g. MOSS-TTS 8B / MOSS-TTS-Nano)
+    ignores the ``speed`` kwarg. 40ms periodic Hann window with 50% overlap
+    and ±15ms correlation search preserves pitch and formants cleanly for
+    male and female voices without phase-vocoder metallic artifacts.
+    """
+    wav = np.asarray(samples, dtype=np.float32).reshape(-1)
+    spd = max(0.5, min(2.0, float(speed or 1.0)))
+    if abs(spd - 1.0) < 1e-3:
+        return wav
+    win_len = int(round(sample_rate * 0.040))
+    if win_len % 2 != 0:
+        win_len += 1
+    syn_hop = win_len // 2
+    if wav.size < win_len * 2:
+        return wav
+
+    delta = int(round(sample_rate * 0.015))
+    ana_hop = syn_hop * spd
+    # Periodic Hann window sums identically to 1.0 at 50% overlap.
+    window = (0.5 - 0.5 * np.cos(2.0 * np.pi * np.arange(win_len, dtype=np.float32) / win_len)).astype(np.float32)
+
+    n_in = wav.size
+    n_frames = max(1, int(np.floor((n_in - win_len) / ana_hop)) + 1)
+    n_out = (n_frames - 1) * syn_hop + win_len
+    out = np.zeros(n_out, dtype=np.float32)
+    weight = np.zeros(n_out, dtype=np.float32)
+
+    # Frame 0 anchored at index 0.
+    out[:win_len] += wav[:win_len] * window
+    weight[:win_len] += window
+    prev_ana = 0
+
+    for k in range(1, n_frames):
+        nom_pos = int(round(k * ana_hop))
+        if nom_pos + win_len > n_in:
+            nom_pos = n_in - win_len
+        nat_pos = prev_ana + syn_hop
+        if nat_pos + win_len > n_in:
+            best_pos = nom_pos
+        else:
+            search_lo = max(0, nom_pos - delta)
+            search_hi = min(n_in - win_len, nom_pos + delta)
+            if search_hi <= search_lo:
+                best_pos = search_lo
+            else:
+                ref = wav[nat_pos : nat_pos + win_len]
+                region = wav[search_lo : search_hi + win_len]
+                # Cross-correlation via numpy; region length is win_len + <=2*delta.
+                corr = np.correlate(region, ref, mode="valid")
+                best_pos = search_lo + int(np.argmax(corr))
+
+        syn_pos = k * syn_hop
+        out[syn_pos : syn_pos + win_len] += wav[best_pos : best_pos + win_len] * window
+        weight[syn_pos : syn_pos + win_len] += window
+        prev_ana = best_pos
+
+    mask = weight > 1e-6
+    out[mask] /= weight[mask]
+    return np.clip(out, -1.0, 1.0).astype(np.float32, copy=False)
 
 
 # Qwen3-TTS CustomVoice (mlx-community/*-CustomVoice-*) baked-in speakers.
@@ -97,7 +250,8 @@ class MlxAudioTtsBackend:
         self._ref_text = ""       # reference transcript (ICL) — stored; see checklist
         self._lang = ""
         self._speakers: list[str] = []  # CustomVoice speaker names when available
-        self._clone_mode = False  # MOSS-TTS-Nano: generate() wants codes/ref, not voice=
+        self._clone_mode = False  # MOSS-TTS family: generate() wants ref_audio/codes, not voice=
+        self._requires_nano_codes = False  # MOSS-TTS-Nano needs builtin codes when no ref_audio
         self._prompt_audio_codes = None  # list[list[int]] from the ONNX builtin manifest
         self.sample_rate = 24000
 
@@ -106,6 +260,7 @@ class MlxAudioTtsBackend:
         self._model = None
         self._speakers = []
         self._clone_mode = False
+        self._requires_nano_codes = False
         self._prompt_audio_codes = None
         try:
             from mlx_audio.tts.utils import load_model
@@ -126,10 +281,12 @@ class MlxAudioTtsBackend:
             if self._voice is None and self._speakers:
                 self._voice = self._default_speaker()
             self._clone_mode = self._detect_clone_mode()
+            self._requires_nano_codes = self._detect_requires_nano_codes()
         except Exception as e:  # missing wheel / not Apple Silicon / bad repo → resolver falls back
             self._model = None
             self._speakers = []
             self._clone_mode = False
+            self._requires_nano_codes = False
             raise BackendLoadError(str(e))
 
     def _default_speaker(self) -> str:
@@ -165,6 +322,23 @@ class MlxAudioTtsBackend:
         except (TypeError, ValueError):
             return False
         return "prompt_audio_codes" in params and "ref_audio" in params
+
+    def _detect_requires_nano_codes(self) -> bool:
+        """True for MOSS-TTS-Nano (16-VQ), which needs builtin prompt_audio_codes
+        when no ref_audio is provided. Flagship MOSS-TTS 8B (moss_tts_delay / 32-VQ)
+        can synthesize without ref_audio and must not receive 16-VQ Nano codes."""
+        if not self._clone_mode:
+            return False
+        model_type = str(
+            getattr(self._model, "model_type", "")
+            or getattr(getattr(self._model, "config", None), "model_type", "")
+            or ""
+        ).lower()
+        if "nano" in model_type:
+            return True
+        if "delay" in model_type or "local" in model_type:
+            return False
+        return True
 
     # ---- voice / language --------------------------------------------------
     def set_language(self, lang) -> None:
@@ -248,6 +422,10 @@ class MlxAudioTtsBackend:
             if self._ref_text:
                 kw["ref_text"] = self._ref_text
             return kw
+        if not self._requires_nano_codes:
+            # Flagship MOSS-TTS (8B delay / local) synthesizes with its default
+            # voice when no ref_audio is set; never feed 16-VQ Nano codes to it.
+            return kw
         name = str(self._voice or "").strip()
         if not name or os.path.isfile(name):
             from .tts_voices import default_builtin_voice_name
@@ -266,6 +444,26 @@ class MlxAudioTtsBackend:
     def _gen_kwargs(self, text, speed) -> dict:
         if self._clone_mode:
             return self._clone_gen_kwargs(text, speed)
+        tts_model_type = str(
+            getattr(getattr(self._model, "config", None), "tts_model_type", "") or ""
+        ).lower()
+        if self._ref_path:
+            if tts_model_type == "custom_voice":
+                raise RuntimeError(
+                    "Apple Silicon 上的 Qwen3-TTS CustomVoice 权重仅包含内置预设音色，不支持参考音频克隆。"
+                    "请改用 MOSS-TTS-Nano (100M) 进行本地克隆，或切换为 Qwen3-TTS Base 权重 / CPU (ONNX) 运行。"
+                )
+            if tts_model_type == "base":
+                kw = {
+                    "text": str(text or ""),
+                    "speed": float(speed),
+                    "ref_audio": self._ref_path,
+                }
+                if self._lang:
+                    kw["lang_code"] = self._lang
+                if self._ref_text:
+                    kw["ref_text"] = self._ref_text
+                return kw
         # CustomVoice models raise if `voice` is omitted or unknown; always
         # resolve to a supported speaker (or a reference-clip path).
         voice = self._resolve_named_speaker(self._voice)
@@ -297,6 +495,30 @@ class MlxAudioTtsBackend:
             return gen(**kw)
         return gen(**{k: v for k, v in kw.items() if k in params})
 
+    def _needs_postprocess_speed(self) -> bool:
+        """True when the loaded MLX model ignores the ``speed`` kwarg (all MOSS-TTS
+        variants and any model whose generate() does not declare an explicit
+        ``speed`` parameter)."""
+        if self._clone_mode:
+            return True
+        gen = getattr(self._model, "generate", None)
+        if not callable(gen):
+            return False
+        try:
+            params = inspect.signature(gen).parameters
+        except (TypeError, ValueError):
+            return False
+        return "speed" not in params
+
+    def _apply_speed_postprocess(self, samples: np.ndarray, speed: float) -> np.ndarray:
+        if not samples.size or not self._needs_postprocess_speed():
+            return samples
+        spd = max(0.5, min(2.0, float(speed or 1.0)))
+        trimmed = _trim_excess_silence(samples, self.sample_rate, speed=spd)
+        if abs(spd - 1.0) >= 1e-3:
+            return _time_stretch_wsola(trimmed, spd, self.sample_rate)
+        return trimmed
+
     # ---- synthesis ---------------------------------------------------------
     def generate(self, text, speed=1.0):
         t0 = time.time()
@@ -305,13 +527,14 @@ class MlxAudioTtsBackend:
         # _extract_samples already returns float32 and np.concatenate preserves
         # it, so `full` is float32 — no redundant astype copy of the whole clip.
         full = np.concatenate(parts) if parts else np.zeros(0, dtype=np.float32)
+        full = self._apply_speed_postprocess(full, speed)
         return full, int((time.time() - t0) * 1000)
 
     def generate_stream(self, text, speed=1.0):
         for chunk in self._invoke_generate(text, speed):
             samples = _extract_samples(chunk)
             if samples.size:
-                yield samples
+                yield self._apply_speed_postprocess(samples, speed)
 
     # ---- lifecycle ---------------------------------------------------------
     def _clear_ref_file(self) -> None:

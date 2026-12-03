@@ -279,7 +279,7 @@ async function main() {
     version,
     name: `MAO Chat ${version}`,
     pub_date: new Date().toISOString(),
-    notes: `<h3>MAO Chat v${version} 更新说明</h3><ul><li>Kokoro 82M 官方端侧语音合成优化：新增多语言文本规范化与软折行合并，并在音频块间加入动态静音修剪，彻底消除卡顿、停顿冗长与语音断层，播报更连贯自然</li><li>视频浮钮与浏览器插件交互优化：优化弹窗关闭后的浮钮恢复显示，提升视频场景下的交互体验</li><li>紧凑字幕控制栏贴靠优化：在窗口化紧凑模式下控制栏紧贴字幕胶囊停靠，消除透明窗口下的多余空隙</li><li>端侧模型下载进度平滑优化：完善 Hugging Face 与 Xet 下载实时字节流回调，模型下载进度平滑显示不卡顿</li></ul>`,
+    notes: `<h3>MAO Chat v${version} 更新说明</h3><ul><li>新增 MOSS-TTS 8B（MLX 8-bit 旗舰克隆）与自定义模型存储目录，支持外接硬盘存放大模型</li><li>新增模型下载源一键切换（Hugging Face 官方 / HF-Mirror 国内加速 / 自定义镜像），镜像异常时自动回退官方源</li><li>新增术语表（Glossary）与双语 SRT 字幕上下文翻译：支持直接导入/导出双语 SRT，自动保留时间轴</li><li>新增轻量 CLI 与标准 MCP Server（<code>mao-chat</code>）：支持外部 Agent 调用离线语音合成、精准 SRT 转录、字幕翻译与一键视频配音（自动语速对齐 + 背景闪避混音）</li><li>安装包深度瘦身：剔除桌面端冗余浏览器 WASM 运行时与无用 sourcemap，大幅缩小体积与更新下载耗时</li></ul>`,
     files: {
       'darwin-arm64': {
         url: dmgPublicUrl,

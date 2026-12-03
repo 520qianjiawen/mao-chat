@@ -47,6 +47,24 @@ interface NativeModelStore {
   bundleProgress: { downloaded: number; total: number };
   /** Last bundle install error (empty when none). */
   bundleError: string;
+  /** Active model cache directory (HF_HOME) reported by main process. */
+  modelDir: string;
+  modelDirDefault: string;
+  modelDirIsCustom: boolean;
+  modelDirEnvOverride: boolean;
+  modelDirSwitching: boolean;
+  modelDirError: string;
+  refreshModelDir: () => Promise<void>;
+  selectModelDir: () => Promise<boolean>;
+  resetModelDir: () => Promise<boolean>;
+  /** Active Hugging Face download endpoint (HF_ENDPOINT) reported by main process. */
+  modelMirrorEndpoint: string;
+  modelMirrorPreset: 'official' | 'hf-mirror' | 'custom';
+  modelMirrorEnvOverride: boolean;
+  modelMirrorSwitching: boolean;
+  modelMirrorError: string;
+  refreshModelMirror: () => Promise<void>;
+  setModelMirror: (endpoint: string) => Promise<boolean>;
   /** Query the main process for SKU + install/mismatch/staged state. */
   refreshBundle: () => Promise<void>;
   /** Download + unpack the machine's bundle via IPC, streaming phased progress. */
@@ -116,7 +134,12 @@ interface NativeModelStore {
 }
 
 // Singleton management connection (separate from session-stage clients).
-const client = new NativeModelClient();
+let client = new NativeModelClient();
+
+function resetManagementClient(): void {
+  try { client.dispose(); } catch { /* ignore */ }
+  client = new NativeModelClient();
+}
 
 // Re-run provider validation so the Start button gates with the cache state.
 /**
@@ -230,6 +253,163 @@ export const useNativeModelStore = create<NativeModelStore>((set, get) => ({
   bundleInstalledSize: null,
   bundleProgress: { downloaded: 0, total: 0 },
   bundleError: '',
+  modelDir: '',
+  modelDirDefault: '',
+  modelDirIsCustom: false,
+  modelDirEnvOverride: false,
+  modelDirSwitching: false,
+  modelDirError: '',
+  modelMirrorEndpoint: '',
+  modelMirrorPreset: 'official',
+  modelMirrorEnvOverride: false,
+  modelMirrorSwitching: false,
+  modelMirrorError: '',
+
+  refreshModelMirror: async () => {
+    if (!isElectron()) return;
+    try {
+      const r = await bundleInvoke('native-host:get-model-mirror');
+      if (r?.ok) {
+        set({
+          modelMirrorEndpoint: r.endpoint || 'https://huggingface.co',
+          modelMirrorPreset: (r.preset as 'official' | 'hf-mirror' | 'custom') || 'official',
+          modelMirrorEnvOverride: !!r.envOverride,
+          modelMirrorError: '',
+        });
+      }
+    } catch {
+      // best-effort when running outside Electron
+    }
+  },
+
+  setModelMirror: async (endpoint: string) => {
+    if (!isElectron() || get().modelMirrorSwitching) return false;
+    set({ modelMirrorSwitching: true, modelMirrorError: '' });
+    try {
+      const r = await bundleInvoke('native-host:set-model-mirror', { endpoint });
+      if (!r?.ok) {
+        set({ modelMirrorSwitching: false, modelMirrorError: r?.error || 'Failed to switch model download source' });
+        return false;
+      }
+      resetManagementClient();
+      set({
+        modelMirrorEndpoint: r.endpoint || 'https://huggingface.co',
+        modelMirrorPreset: (r.preset as 'official' | 'hf-mirror' | 'custom') || 'official',
+        modelMirrorEnvOverride: !!r.envOverride,
+        sidecarStatus: 'idle',
+        catalog: {},
+        statuses: {},
+        errors: {},
+        asrResolved: null,
+        translationResolved: null,
+        ttsResolved: null,
+      });
+      await get().ensureCatalog();
+      await revalidateNativeProvider();
+      set({ modelMirrorSwitching: false });
+      return true;
+    } catch (err) {
+      set({
+        modelMirrorSwitching: false,
+        modelMirrorError: err instanceof Error ? err.message : String(err),
+      });
+      return false;
+    }
+  },
+
+  refreshModelDir: async () => {
+    if (!isElectron()) return;
+    try {
+      const r = await bundleInvoke('native-host:get-model-dir');
+      if (r?.ok) {
+        set({
+          modelDir: r.dir || '',
+          modelDirDefault: r.defaultDir || '',
+          modelDirIsCustom: !!r.isCustom,
+          modelDirEnvOverride: !!r.envOverride,
+          modelDirError: '',
+        });
+      }
+    } catch {
+      // best-effort when running outside Electron
+    }
+  },
+
+  selectModelDir: async () => {
+    if (!isElectron() || get().modelDirSwitching) return false;
+    set({ modelDirSwitching: true, modelDirError: '' });
+    try {
+      const r = await bundleInvoke('native-host:select-model-dir');
+      if (r?.canceled) {
+        set({ modelDirSwitching: false });
+        return false;
+      }
+      if (!r?.ok) {
+        set({ modelDirSwitching: false, modelDirError: r?.error || 'Failed to switch model folder' });
+        return false;
+      }
+      resetManagementClient();
+      set({
+        modelDir: r.dir || '',
+        modelDirDefault: r.defaultDir || '',
+        modelDirIsCustom: !!r.isCustom,
+        modelDirEnvOverride: !!r.envOverride,
+        sidecarStatus: 'idle',
+        catalog: {},
+        statuses: {},
+        errors: {},
+        asrResolved: null,
+        translationResolved: null,
+        ttsResolved: null,
+      });
+      await get().ensureCatalog();
+      await revalidateNativeProvider();
+      set({ modelDirSwitching: false });
+      return true;
+    } catch (err) {
+      set({
+        modelDirSwitching: false,
+        modelDirError: err instanceof Error ? err.message : String(err),
+      });
+      return false;
+    }
+  },
+
+  resetModelDir: async () => {
+    if (!isElectron() || get().modelDirSwitching) return false;
+    set({ modelDirSwitching: true, modelDirError: '' });
+    try {
+      const r = await bundleInvoke('native-host:reset-model-dir');
+      if (!r?.ok) {
+        set({ modelDirSwitching: false, modelDirError: r?.error || 'Failed to reset model folder' });
+        return false;
+      }
+      resetManagementClient();
+      set({
+        modelDir: r.dir || '',
+        modelDirDefault: r.defaultDir || '',
+        modelDirIsCustom: !!r.isCustom,
+        modelDirEnvOverride: !!r.envOverride,
+        sidecarStatus: 'idle',
+        catalog: {},
+        statuses: {},
+        errors: {},
+        asrResolved: null,
+        translationResolved: null,
+        ttsResolved: null,
+      });
+      await get().ensureCatalog();
+      await revalidateNativeProvider();
+      set({ modelDirSwitching: false });
+      return true;
+    } catch (err) {
+      set({
+        modelDirSwitching: false,
+        modelDirError: err instanceof Error ? err.message : String(err),
+      });
+      return false;
+    }
+  },
 
   refreshBundle: async () => {
     if (get().bundleStatus === 'installing') return; // never clobber a live install

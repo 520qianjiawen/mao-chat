@@ -7,6 +7,10 @@ const mocks = vi.hoisted(() => ({
   ttsGenerate: vi.fn(),
   ttsInit: vi.fn(),
   ttsSetVoice: vi.fn(),
+  ttsSetReferenceVoice: vi.fn(),
+  ttsSetStyleVoice: vi.fn(),
+  customVoices: [] as Array<{ id: number; name: string; hasTranscript?: boolean }>,
+  resolveCustomVoice: vi.fn(),
   geminiSpeech: vi.fn(),
   geminiTranslate: vi.fn(),
   sidecarStatus: 'ready' as 'idle' | 'starting' | 'ready' | 'unavailable',
@@ -122,10 +126,23 @@ vi.mock('../../stores/nativeModelStore', () => ({
     ];
   }),
 }));
+vi.mock('../../lib/local-inference/native/nativeVoiceStores', () => ({
+  voiceStoreFor: (custom: string) => (custom === 'none' ? null : {
+    kind: custom,
+    capability: { importModes: ['upload'], curation: false, presentation: 'dropdown' },
+    list: vi.fn(async () => mocks.customVoices),
+    onImport: vi.fn(),
+    rename: vi.fn(),
+    delete: vi.fn(),
+    resolveApply: mocks.resolveCustomVoice,
+  }),
+}));
 vi.mock('../../lib/local-inference/native/NativeTtsClient', () => ({
   NativeTtsClient: class {
     init = mocks.ttsInit;
     setVoice = mocks.ttsSetVoice;
+    setReferenceVoice = mocks.ttsSetReferenceVoice;
+    setStyleVoice = mocks.ttsSetStyleVoice;
     setSpeaker = vi.fn();
     generate = mocks.ttsGenerate;
     cancel = vi.fn();
@@ -154,6 +171,10 @@ describe('TextToSpeechDialog modes', () => {
     mocks.translate.mockReset().mockResolvedValue({ translatedText: 'Editable translation.', inferenceTimeMs: 80 });
     mocks.ttsInit.mockReset().mockResolvedValue({ sampleRate: 24_000 });
     mocks.ttsSetVoice.mockReset().mockResolvedValue(undefined);
+    mocks.ttsSetReferenceVoice.mockReset().mockResolvedValue(undefined);
+    mocks.ttsSetStyleVoice.mockReset().mockResolvedValue(undefined);
+    mocks.customVoices = [];
+    mocks.resolveCustomVoice.mockReset().mockResolvedValue(null);
     mocks.ttsGenerate.mockReset().mockResolvedValue({
       samples: new Float32Array([0.1, 0.2]), sampleRate: 24_000, generationTimeMs: 30,
     });
@@ -412,5 +433,31 @@ describe('TextToSpeechDialog modes', () => {
     expect(screen.queryByRole('button', { name: '取消' })).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: '生成语音' })).not.toBeDisabled();
     resolveGen(new ArrayBuffer(64));
+  });
+
+  it('lists and applies imported custom cloned voices for clone-capable local models', async () => {
+    const clipAudio = new Float32Array([0.1, -0.2, 0.3]);
+    mocks.settings.ttsModel = 'moss-tts-nano';
+    mocks.settings.ttsVoice = 'custom:7';
+    mocks.customVoices = [{ id: 7, name: 'Caleb', hasTranscript: true }];
+    mocks.resolveCustomVoice.mockResolvedValue({
+      kind: 'clip',
+      audio: clipAudio,
+      sampleRate: 24_000,
+      transcript: 'Welcome to our line.',
+    });
+
+    render(<TextToSpeechDialog isOpen onClose={vi.fn()} onOpenSettings={vi.fn()} />);
+
+    await waitFor(() => expect(screen.getByRole('option', { name: 'Caleb' })).toBeInTheDocument());
+    expect(screen.getByRole('combobox', { name: /声音/ })).toHaveValue('custom:7');
+
+    fireEvent.change(screen.getByPlaceholderText('在这里输入文字…'), { target: { value: 'Hello Caleb' } });
+    fireEvent.click(screen.getByRole('button', { name: '生成语音' }));
+
+    await waitFor(() => expect(mocks.ttsSetReferenceVoice).toHaveBeenCalledTimes(1));
+    expect(mocks.ttsSetReferenceVoice).toHaveBeenCalledWith(clipAudio, 24_000, 'Welcome to our line.');
+    expect(mocks.ttsSetVoice).not.toHaveBeenCalled();
+    expect(mocks.ttsGenerate).toHaveBeenCalledTimes(1);
   });
 });

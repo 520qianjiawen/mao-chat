@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+# MAO Chat CLI & MCP launcher.
+# Discovers the bundled/dev Python sidecar runtime and invokes sokuji_sidecar.cli.
+set -euo pipefail
+
+# Resolve symlinks so `~/.local/bin/mao-chat` finds the real repo or app bundle.
+SOURCE="${BASH_SOURCE[0]}"
+while [[ -L "$SOURCE" ]]; do
+  DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+  SOURCE="$(readlink "$SOURCE")"
+  [[ "$SOURCE" != /* ]] && SOURCE="$DIR/$SOURCE"
+done
+SCRIPT_DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+ROOT_DIR="$(cd -P "$SCRIPT_DIR/.." && pwd)"
+
+export MAO_CHAT_ROOT="$ROOT_DIR"
+
+# 1. Pick the sidecar Python executable in priority order.
+PYTHON="${SOKUJI_SIDECAR_PYTHON:-}"
+if [[ -z "$PYTHON" || ! -x "$PYTHON" ]]; then
+  for candidate in \
+    "$ROOT_DIR/sidecar-runtime/python/bin/python3" \
+    "$ROOT_DIR/resources/sidecar-runtime/python/bin/python3" \
+    "/Applications/MAO Chat.app/Contents/Resources/sidecar-runtime/python/bin/python3" \
+    "$HOME/Library/Application Support/MAO Chat/sidecar/mac/python/bin/python3" \
+    "$ROOT_DIR/sidecar/.venv/bin/python3" \
+    "$ROOT_DIR/sidecar/.venv/bin/python"
+  do
+    if [[ -x "$candidate" ]]; then
+      PYTHON="$candidate"
+      break
+    fi
+  done
+fi
+
+if [[ -z "$PYTHON" ]]; then
+  PYTHON="$(command -v python3 || true)"
+fi
+
+if [[ -z "$PYTHON" || ! -x "$PYTHON" ]]; then
+  echo "Error: Could not find a Python runtime for MAO Chat sidecar." >&2
+  exit 1
+fi
+
+# 2. Prioritize the newest sokuji_sidecar package on PYTHONPATH.
+SIDECAR_SRC=""
+for candidate in \
+  "$ROOT_DIR/sidecar" \
+  "/Applications/MAO Chat.app/Contents/Resources/sidecar" \
+  "$ROOT_DIR/sidecar-runtime/app" \
+  "$ROOT_DIR/resources/sidecar-runtime/app"
+do
+  if [[ -d "$candidate/sokuji_sidecar" ]]; then
+    SIDECAR_SRC="$candidate"
+    break
+  fi
+done
+
+if [[ -n "$SIDECAR_SRC" ]]; then
+  export PYTHONPATH="$SIDECAR_SRC${PYTHONPATH:+:$PYTHONPATH}"
+fi
+
+exec "$PYTHON" -m sokuji_sidecar.cli "$@"

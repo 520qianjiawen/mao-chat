@@ -1,7 +1,7 @@
 {
   "name": "mao-chat",
   "productName": "MAO Chat",
-  "version": "1.0.58",
+  "version": "1.0.59",
   "sidecarVersion": "0.1.13",
   "private": true,
   "main": "dist-electron/main.js",
@@ -31,12 +31,10 @@
       "!build/assets/test-tone*.mp3",
       "!node_modules/**/*.map",
       "!build/wasm/**",
-      "build/wasm/sherpa-onnx-asr/**",
-      "build/wasm/sherpa-onnx-asr-stream/**",
-      "build/wasm/sherpa-onnx-tts/**",
-      "build/wasm/ort/**",
+      "build/wasm/ort/ort-wasm-simd-threaded.jsep.wasm",
+      "build/wasm/ort/ort-wasm-simd-threaded.jsep.mjs",
+      "build/wasm/ort/ort-wasm-simd-threaded.mjs",
       "build/wasm/vad/**",
-      "build/wasm/piper-plus/**",
       "build/wasm/gtcrn/**"
     ],
     "extraResources": [
@@ -52,6 +50,14 @@
       {
         "from": "sidecar/sokuji_sidecar",
         "to": "sidecar/sokuji_sidecar"
+      },
+      {
+        "from": "bin",
+        "to": "bin"
+      },
+      {
+        "from": "skills",
+        "to": "skills"
       }
     ],
     "linux": {

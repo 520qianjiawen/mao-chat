@@ -646,7 +646,7 @@ app.on('activate', function () {
 app.on('will-quit', cleanupAndExit);
 
 // IPC handler for app version
-nativeHost.registerIpc(ipcMain);
+nativeHost.registerIpc(ipcMain, () => mainWindow);
 
 // ---- Self-contained sidecar bundle install/status (distribution spec) ----
 // SKU detection + bundle download live in the main process because the sidecar

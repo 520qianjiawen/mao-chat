@@ -11,6 +11,10 @@ import {
   resolveNativeTts,
   voiceCapability,
 } from '../../lib/local-inference/native/nativeCatalog';
+import {
+  voiceStoreFor,
+  type NativeCustomVoice,
+} from '../../lib/local-inference/native/nativeVoiceStores';
 import { buildDefaultLocalPrompt } from '../../lib/local-inference/prompts';
 import {
   nativeListTtsVoices,
@@ -248,6 +252,7 @@ const TextToSpeechDialog: React.FC<TextToSpeechDialogProps> = ({
   });
   const selectedVibe = OPENAI_SPEECH_VIBES.find((item) => item.id === vibeId) ?? OPENAI_SPEECH_VIBES[0];
   const [voices, setVoices] = useState<NativeVoiceInfo[]>([]);
+  const [customVoices, setCustomVoices] = useState<NativeCustomVoice[]>([]);
   const [checkingModel, setCheckingModel] = useState(false);
   const [speed, setSpeed] = useState(settings.ttsSpeed || 1);
   const [translating, setTranslating] = useState(false);
@@ -288,6 +293,18 @@ const TextToSpeechDialog: React.FC<TextToSpeechDialogProps> = ({
   const capability = (isGeminiSpeech || isOpenAISpeech)
     ? { builtin: 'named' as const, custom: 'none' as const }
     : voiceCapability(selectedModel);
+  const voiceStore = useMemo(
+    () => (isGeminiSpeech || isOpenAISpeech || !selectedModelId
+      ? null
+      : voiceStoreFor(capability.custom, selectedModelId)),
+    [capability.custom, isGeminiSpeech, isOpenAISpeech, selectedModelId],
+  );
+  const eligibleCustomVoices = useMemo(
+    () => (capability.transcriptRequired
+      ? customVoices.filter((v) => v.hasTranscript)
+      : customVoices),
+    [capability.transcriptRequired, customVoices],
+  );
   const translationModelId = resolveNativeTranslation(settings.translationModel) || 'qwen2.5-0.5b';
   const translationModel = catalog[translationModelId];
   const translationStatus = statuses[translationModelId];
@@ -405,6 +422,18 @@ const TextToSpeechDialog: React.FC<TextToSpeechDialogProps> = ({
   }, [language, modelLanguages, selectedModel, settings.targetLanguage]);
 
   useEffect(() => {
+    if (!isOpen || !voiceStore) {
+      setCustomVoices([]);
+      return;
+    }
+    let cancelled = false;
+    voiceStore.list()
+      .then((list) => { if (!cancelled) setCustomVoices(list); })
+      .catch(() => { if (!cancelled) setCustomVoices([]); });
+    return () => { cancelled = true; };
+  }, [isOpen, voiceStore, settings.ttsVoice]);
+
+  useEffect(() => {
     if (!isOpen) return;
     if (isGeminiSpeech) {
       setCheckingModel(false);
@@ -453,7 +482,8 @@ const TextToSpeechDialog: React.FC<TextToSpeechDialogProps> = ({
 
   // Resolve default / stored voice when model, language, or voice list changes.
   useEffect(() => {
-    if (capability.builtin !== 'named') {
+    const customIds = new Set(eligibleCustomVoices.map((item) => `custom:${item.id}`));
+    if (capability.builtin !== 'named' && customIds.size === 0) {
       if (capability.builtin === 'range') {
         const max = Math.max(0, (selectedModel?.numSpeakers ?? 1) - 1);
         const fromSettings = settings.ttsVoice?.startsWith('sid:')
@@ -467,29 +497,34 @@ const TextToSpeechDialog: React.FC<TextToSpeechDialogProps> = ({
       return;
     }
     const names = new Set(voiceOptions.map((item) => item.name));
-    if (names.size > 0 && names.has(voice)) return;
-    const settingsBuiltin = isGeminiSpeech
+    if (voice && (names.has(voice) || customIds.has(voice))) return;
+    const settingsPreferred = isGeminiSpeech
       ? ''
       : (isOpenAISpeech
         ? (openaiSettings.voice || '')
-        : (settings.ttsVoice?.startsWith('builtin:')
-          ? settings.ttsVoice.slice('builtin:'.length)
-          : ''));
+        : (settings.ttsVoice?.startsWith('custom:') && customIds.has(settings.ttsVoice)
+          ? settings.ttsVoice
+          : (settings.ttsVoice?.startsWith('builtin:')
+            ? settings.ttsVoice.slice('builtin:'.length)
+            : '')));
+    const validSettingsPreferred = settingsPreferred
+      && (names.has(settingsPreferred) || customIds.has(settingsPreferred))
+      ? settingsPreferred
+      : '';
     const fallbackId = isGeminiSpeech
       ? (voiceOptions[0]?.name || 'Puck')
       : (isOpenAISpeech
         ? (voiceOptions[0]?.name || 'alloy')
         : (defaultTtsVoice(language, voices).replace(/^builtin:/, '')
           || voiceOptions[0]?.name
+          || (eligibleCustomVoices[0] ? `custom:${eligibleCustomVoices[0].id}` : '')
           || ''));
-    const next = readStoredVoice(
-      selectedModelId,
-      language,
-      (settingsBuiltin && names.has(settingsBuiltin) ? settingsBuiltin : '') || fallbackId,
-    );
-    setVoice(next);
+    const stored = readStoredVoice(selectedModelId, language, '');
+    const validStored = stored && (names.has(stored) || customIds.has(stored)) ? stored : '';
+    setVoice(validStored || validSettingsPreferred || fallbackId);
   }, [
     capability.builtin,
+    eligibleCustomVoices,
     isGeminiSpeech,
     isOpenAISpeech,
     language,
@@ -777,7 +812,18 @@ const TextToSpeechDialog: React.FC<TextToSpeechDialogProps> = ({
         disposeClient();
         const client = new NativeTtsClient();
         await client.init(selectedModelId, device, language, ttsVariant);
-        if (capability.builtin === 'named' && voice) {
+        if (voice.startsWith('custom:') && voiceStore) {
+          const customId = Number(voice.slice('custom:'.length));
+          const payload = Number.isFinite(customId) ? await voiceStore.resolveApply(customId) : null;
+          if (!payload) {
+            throw new Error(t('ttsTool.customVoiceNotFound', '未找到所选的自定义声音，请在设置中重新导入。'));
+          }
+          if (payload.kind === 'clip') {
+            await client.setReferenceVoice(payload.audio, payload.sampleRate, payload.transcript);
+          } else if (payload.kind === 'style') {
+            await client.setStyleVoice(payload.styleTtl, payload.styleDp);
+          }
+        } else if (capability.builtin === 'named' && voice) {
           await client.setVoice(voice);
         } else if (capability.builtin === 'range') {
           await client.setSpeaker(Number(voice) || 0);
@@ -864,6 +910,7 @@ const TextToSpeechDialog: React.FC<TextToSpeechDialogProps> = ({
     translating,
     ttsVariant,
     voice,
+    voiceStore,
     voices.length,
   ]);
 
@@ -1159,11 +1206,26 @@ const TextToSpeechDialog: React.FC<TextToSpeechDialogProps> = ({
                 ))}
               </select>
             </label>
-            {capability.builtin === 'named' && (
+            {(capability.builtin === 'named' || eligibleCustomVoices.length > 0) && (
               <label className="text-to-speech__field">
-                <span>{t('ttsTool.voice', '声音')}（{voiceOptions.length}）</span>
+                <span>{t('ttsTool.voice', '声音')}（{voiceOptions.length + eligibleCustomVoices.length}）</span>
                 <select value={voice} onChange={(event) => { setVoice(event.target.value); clearAudio(); setError(''); }}>
-                  {voiceOptions.length > 0 ? voiceOptions.map((item) => (
+                  {eligibleCustomVoices.length > 0 ? (
+                    <>
+                      <optgroup label={t('voiceLibrary.myVoices', '我的声音')}>
+                        {eligibleCustomVoices.map((item) => (
+                          <option key={`custom:${item.id}`} value={`custom:${item.id}`}>{item.name}</option>
+                        ))}
+                      </optgroup>
+                      {voiceOptions.length > 0 && (
+                        <optgroup label={t('voiceLibrary.presets', '预设')}>
+                          {voiceOptions.map((item) => (
+                            <option key={item.name} value={item.name}>{voiceLabel(item)}</option>
+                          ))}
+                        </optgroup>
+                      )}
+                    </>
+                  ) : voiceOptions.length > 0 ? voiceOptions.map((item) => (
                     <option key={item.name} value={item.name}>{voiceLabel(item)}</option>
                   )) : (
                     <option value="">{checkingModel
@@ -1224,12 +1286,27 @@ const TextToSpeechDialog: React.FC<TextToSpeechDialogProps> = ({
           </div>
         )}
 
-        {mode === 'translate' && capability.builtin === 'named' && (
+        {mode === 'translate' && (capability.builtin === 'named' || eligibleCustomVoices.length > 0) && (
           <label className="text-to-speech__field">
-            <span>{t('ttsTool.voice', '声音')}（{voiceOptions.length}）</span>
+            <span>{t('ttsTool.voice', '声音')}（{voiceOptions.length + eligibleCustomVoices.length}）</span>
             {/* Voice only affects TTS — keep the translation result when switching voices. */}
             <select value={voice} onChange={(event) => { setVoice(event.target.value); clearAudio(); setError(''); }}>
-              {voiceOptions.length > 0 ? voiceOptions.map((item) => (
+              {eligibleCustomVoices.length > 0 ? (
+                <>
+                  <optgroup label={t('voiceLibrary.myVoices', '我的声音')}>
+                    {eligibleCustomVoices.map((item) => (
+                      <option key={`custom:${item.id}`} value={`custom:${item.id}`}>{item.name}</option>
+                    ))}
+                  </optgroup>
+                  {voiceOptions.length > 0 && (
+                    <optgroup label={t('voiceLibrary.presets', '预设')}>
+                      {voiceOptions.map((item) => (
+                        <option key={item.name} value={item.name}>{voiceLabel(item)}</option>
+                      ))}
+                    </optgroup>
+                  )}
+                </>
+              ) : voiceOptions.length > 0 ? voiceOptions.map((item) => (
                 <option key={item.name} value={item.name}>{voiceLabel(item)}</option>
               )) : (
                 <option value="">{checkingModel

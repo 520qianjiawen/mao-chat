@@ -2,9 +2,12 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowLeftRight,
   AudioLines,
+  BookMarked,
   Camera,
   Check,
   Clipboard,
+  Download,
+  FileText,
   Languages,
   Loader2,
   MousePointerClick,
@@ -34,6 +37,14 @@ import {
 import { speakText, stopSpeaking } from '../../utils/speechVoice';
 import { useLocalNativeSettings } from '../../stores/settingsStore';
 import { LANGUAGE_OPTIONS, getLanguageDisplayName } from '../../utils/languages';
+import {
+  buildGlossaryAndContextPrompt,
+  formatBilingualSrtText,
+  looksLikeSrt,
+  parseGlossaryText,
+  parseSrtText,
+  type BilingualSrtLayout,
+} from '../../utils/srtGlossary';
 import './TextTranslationView.scss';
 
 interface TextTranslationViewProps {
@@ -59,6 +70,7 @@ const POPULAR_LANGUAGES = ['zh', 'en', 'ja', 'ko', 'fr', 'de', 'es', 'ru', 'it',
 
 const STORAGE_KEY_ZHIPU = 'mao_qt_zhipu_api_key';
 const STORAGE_KEY_SILICON = 'mao_qt_silicon_api_key';
+const STORAGE_KEY_GLOSSARY = 'mao_translation_glossary';
 
 export function isCustomTranslationModel(id: string | null | undefined): boolean {
   return id === 'zhipu' || id === 'siliconflow' || id === 'apple-system';
@@ -314,6 +326,23 @@ export const TextTranslationView: React.FC<TextTranslationViewProps> = ({
   const [showKeyModal, setShowKeyModal] = useState<'zhipu' | 'siliconflow' | null>(null);
   const [tempKeyInput, setTempKeyInput] = useState('');
 
+  // Terminology Glossary & Bilingual SRT mode
+  const [glossaryText, setGlossaryText] = useState<string>(() => {
+    try { return localStorage.getItem(STORAGE_KEY_GLOSSARY) || ''; } catch { return ''; }
+  });
+  const [showGlossary, setShowGlossary] = useState(false);
+  const [srtLayout, setSrtLayout] = useState<BilingualSrtLayout>('translation-first');
+  const [srtFileName, setSrtFileName] = useState<string>('subtitles');
+  const srtFileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const glossaryMap = useMemo(() => parseGlossaryText(glossaryText), [glossaryText]);
+  const glossaryCount = Object.keys(glossaryMap).length;
+
+  const handleGlossaryChange = useCallback((val: string) => {
+    setGlossaryText(val);
+    try { localStorage.setItem(STORAGE_KEY_GLOSSARY, val); } catch { /* ignore */ }
+  }, []);
+
   const saveZhipuKey = useCallback((key: string) => {
     const trimmed = key.trim();
     setZhipuApiKey(trimmed);
@@ -480,12 +509,20 @@ export const TextTranslationView: React.FC<TextTranslationViewProps> = ({
         }
       }
 
-      // Build clean system prompt for text/article translation
+      // Build clean system prompt for text/article translation (with optional glossary)
       const srcDisplay = curSourceLang === 'auto' ? 'the source language' : (LANGUAGE_OPTIONS[curSourceLang]?.englishName || curSourceLang);
       const tgtDisplay = LANGUAGE_OPTIONS[curTargetLang]?.englishName || curTargetLang;
-      const textPrompt = `You are a professional translator. Translate the text from ${srcDisplay} to ${tgtDisplay} accurately and fluently. Preserve all formatting, line breaks, and nuances. Output ONLY the translation. No explanations, notes, or commentary.`;
+      const baseTextPrompt = `You are a professional translator. Translate the text from ${srcDisplay} to ${tgtDisplay} accurately and fluently. Preserve all formatting, line breaks, and nuances. Output ONLY the translation. No explanations, notes, or commentary.`;
 
-      const translateSingleChunk = async (chunk: string): Promise<string> => {
+      const translateSingleChunk = async (
+        chunk: string,
+        contextHistory?: Array<{ source: string; translation: string }>,
+      ): Promise<string> => {
+        const promptWithGlossary = buildGlossaryAndContextPrompt(
+          baseTextPrompt,
+          glossaryMap,
+          contextHistory,
+        );
         if (curModelId === 'zhipu') {
           const client = new ZhipuTranslatorClient({ apiKey: zhipuApiKey });
           const r = await client.translate(chunk, curSourceLang, curTargetLang);
@@ -503,13 +540,34 @@ export const TextTranslationView: React.FC<TextTranslationViewProps> = ({
         }
         const r = await clientInstance!.client.translate(
           chunk,
-          isOnline ? '' : textPrompt,
+          isOnline ? '' : promptWithGlossary,
           !isOnline && !isOllamaTranslation(curModelId),
         );
         return (r.translatedText || '').trim();
       };
 
-      const output = await translateWithPreservedFormatting(translateSingleChunk, value);
+      let output = '';
+      if (looksLikeSrt(value)) {
+        const cues = parseSrtText(value);
+        if (cues.length > 0) {
+          const history: Array<{ source: string; translation: string }> = [];
+          for (const cue of cues) {
+            if (runRef.current !== run) return;
+            const ctx = history.slice(-3);
+            let tr = await translateSingleChunk(cue.text, ctx);
+            if ((!tr || (ctx.length > 0 && tr.length > Math.max(80, cue.text.length * 4))) && ctx.length > 0) {
+              tr = await translateSingleChunk(cue.text);
+            }
+            cue.translation = tr;
+            history.push({ source: cue.text, translation: tr });
+          }
+          output = formatBilingualSrtText(cues, srtLayout);
+        } else {
+          output = await translateWithPreservedFormatting((chunk) => translateSingleChunk(chunk), value);
+        }
+      } else {
+        output = await translateWithPreservedFormatting((chunk) => translateSingleChunk(chunk), value);
+      }
 
       if (runRef.current !== run) return;
 
@@ -534,7 +592,41 @@ export const TextTranslationView: React.FC<TextTranslationViewProps> = ({
     settings.translationVariantByModel,
     settings.deeplApiKey,
     settings.translationDevice,
+    glossaryMap,
+    srtLayout,
   ]);
+
+  const isSrtMode = useMemo(() => looksLikeSrt(sourceText), [sourceText]);
+
+  const handleImportSrtFile = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setSrtFileName(file.name.replace(/\.(srt|vtt|txt)$/i, '') || 'subtitles');
+    const reader = new FileReader();
+    reader.onload = () => {
+      const content = typeof reader.result === 'string' ? reader.result : '';
+      if (content.trim()) {
+        setSourceText(content);
+      }
+    };
+    reader.readAsText(file, 'utf-8');
+  }, []);
+
+  const handleExportSrt = useCallback(() => {
+    if (!translatedText.trim()) return;
+    const blob = new Blob([translatedText.endsWith('\n') ? translatedText : `${translatedText}\n`], {
+      type: 'application/x-subrip;charset=utf-8',
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${srtFileName}.${targetLang}.srt`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  }, [translatedText, srtFileName, targetLang]);
 
   const handleTranslateRef = useRef(handleTranslate);
   useEffect(() => {
@@ -1066,6 +1158,31 @@ export const TextTranslationView: React.FC<TextTranslationViewProps> = ({
           </div>
         </div>
 
+        {/* Glossary Toggle & SRT Layout */}
+        <button
+          type="button"
+          className={`action-btn${showGlossary || glossaryCount > 0 ? ' is-active' : ''}`}
+          onClick={() => setShowGlossary((v) => !v)}
+          title="配置专有名词术语表（实时注入翻译提示词）"
+        >
+          <BookMarked size={14} />
+          <span>{glossaryCount > 0 ? `术语表 (${glossaryCount})` : '术语表'}</span>
+        </button>
+
+        {isSrtMode && (
+          <select
+            className="tt-srt-layout-select"
+            value={srtLayout}
+            onChange={(e) => setSrtLayout(e.target.value as BilingualSrtLayout)}
+            aria-label="SRT 字幕排版"
+            title="SRT 字幕导出排版"
+          >
+            <option value="translation-first">双语 · 译文在上</option>
+            <option value="source-first">双语 · 原文在上</option>
+            <option value="translation-only">仅译文 SRT</option>
+          </select>
+        )}
+
         {/* Big Translate Action Button */}
         <button
           type="button"
@@ -1088,6 +1205,22 @@ export const TextTranslationView: React.FC<TextTranslationViewProps> = ({
           )}
         </button>
       </div>
+
+      {showGlossary && (
+        <div className="tt-glossary-panel" data-testid="translation-glossary-panel">
+          <div className="tt-glossary-header">
+            <span>术语表（Glossary）</span>
+            <span className="tt-glossary-hint">每行一条，格式：原文=译文（如 MAO Chat=猫聊）</span>
+          </div>
+          <textarea
+            className="tt-glossary-textarea"
+            value={glossaryText}
+            onChange={(e) => handleGlossaryChange(e.target.value)}
+            placeholder={'MAO Chat=猫聊\nGranulator=破碎机\nKokoro=可可罗'}
+            spellCheck={false}
+          />
+        </div>
+      )}
 
       {/* Dual Pane Translation Workspace */}
       <div className="text-translation-view__workspace">
@@ -1155,6 +1288,23 @@ export const TextTranslationView: React.FC<TextTranslationViewProps> = ({
                 <Clipboard size={14} />
                 <span>{t('textTranslation.paste', '粘贴')}</span>
               </button>
+
+              <button
+                type="button"
+                className="action-btn"
+                onClick={() => srtFileInputRef.current?.click()}
+                title="导入 .srt 字幕文件进行上下文双语翻译"
+              >
+                <FileText size={14} />
+                <span>导入 SRT</span>
+              </button>
+              <input
+                ref={srtFileInputRef}
+                type="file"
+                accept=".srt,.vtt,.txt"
+                style={{ display: 'none' }}
+                onChange={handleImportSrtFile}
+              />
 
               <button
                 type="button"
@@ -1338,6 +1488,19 @@ export const TextTranslationView: React.FC<TextTranslationViewProps> = ({
                 {isSpeaking ? <VolumeX size={14} /> : <Volume2 size={14} />}
                 <span>{isSpeaking ? '停止' : '朗读'}</span>
               </button>
+
+              {isSrtMode && (
+                <button
+                  type="button"
+                  className="action-btn"
+                  onClick={handleExportSrt}
+                  disabled={!translatedText}
+                  title="导出翻译后的双语/译文 SRT 字幕文件"
+                >
+                  <Download size={14} />
+                  <span>导出 SRT</span>
+                </button>
+              )}
 
               {onSendToTextToSpeech && (
                 <button

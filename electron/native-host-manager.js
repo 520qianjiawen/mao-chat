@@ -61,6 +61,185 @@ function parseHandshake(line) {
   }
 }
 
+const MODEL_DIR_CONFIG_FILE = 'native-host-config.json';
+const RUNTIME_DISCOVERY_FILE = 'runtime.json';
+const DEFAULT_HF_ENDPOINT = 'https://huggingface.co';
+const HF_MIRROR_ENDPOINT = 'https://hf-mirror.com';
+
+function writeRuntimeDiscovery(userDataDir, info) {
+  if (!userDataDir || !info || typeof info.port !== 'number') return;
+  try {
+    const filePath = path.join(userDataDir, RUNTIME_DISCOVERY_FILE);
+    const payload = {
+      port: info.port,
+      pid: info.pid ?? null,
+      source: info.source ?? null,
+      updatedAt: new Date().toISOString(),
+    };
+    fs.mkdirSync(userDataDir, { recursive: true });
+    fs.writeFileSync(filePath, JSON.stringify(payload, null, 2), 'utf8');
+  } catch {
+    // Best-effort discovery file — never block sidecar startup.
+  }
+}
+
+function readRuntimeDiscovery(userDataDir) {
+  if (!userDataDir) return null;
+  try {
+    const filePath = path.join(userDataDir, RUNTIME_DISCOVERY_FILE);
+    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    if (parsed && typeof parsed.port === 'number' && parsed.port > 0) {
+      return parsed;
+    }
+  } catch {
+    // Missing or invalid discovery file.
+  }
+  return null;
+}
+
+function clearRuntimeDiscovery(userDataDir, expectedPid) {
+  if (!userDataDir) return;
+  try {
+    const filePath = path.join(userDataDir, RUNTIME_DISCOVERY_FILE);
+    if (expectedPid != null) {
+      const current = readRuntimeDiscovery(userDataDir);
+      if (current && current.pid != null && current.pid !== expectedPid) return;
+    }
+    fs.rmSync(filePath, { force: true });
+  } catch {
+    // Best-effort cleanup.
+  }
+}
+
+function readNativeHostConfig(userDataDir) {
+  if (!userDataDir) return {};
+  try {
+    const cfgPath = path.join(userDataDir, MODEL_DIR_CONFIG_FILE);
+    const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
+  } catch {
+    // Missing or malformed config falls back to defaults.
+  }
+  return {};
+}
+
+function writeNativeHostConfig(userDataDir, mutator) {
+  const cfgPath = path.join(userDataDir, MODEL_DIR_CONFIG_FILE);
+  const existing = readNativeHostConfig(userDataDir);
+  mutator(existing);
+  fs.mkdirSync(userDataDir, { recursive: true });
+  fs.writeFileSync(cfgPath, JSON.stringify(existing, null, 2), 'utf8');
+}
+
+function readCustomModelDir(userDataDir) {
+  const raw = readNativeHostConfig(userDataDir);
+  if (typeof raw.modelCacheDir === 'string') {
+    const trimmed = raw.modelCacheDir.trim();
+    return trimmed || null;
+  }
+  return null;
+}
+
+function writeCustomModelDir(userDataDir, dirPath) {
+  const trimmed = typeof dirPath === 'string' ? dirPath.trim() : '';
+  writeNativeHostConfig(userDataDir, (existing) => {
+    if (trimmed) {
+      existing.modelCacheDir = trimmed;
+    } else {
+      delete existing.modelCacheDir;
+    }
+  });
+}
+
+function normalizeHfEndpoint(raw) {
+  if (raw == null) return '';
+  const trimmed = String(raw).trim().replace(/\/+$/, '');
+  if (!trimmed) return '';
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error('Invalid mirror URL (must start with http:// or https://)');
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('Invalid mirror URL (must start with http:// or https://)');
+  }
+  const normalized = trimmed;
+  if (normalized.toLowerCase() === DEFAULT_HF_ENDPOINT) return '';
+  return normalized;
+}
+
+function readCustomHfEndpoint(userDataDir) {
+  const raw = readNativeHostConfig(userDataDir);
+  if (typeof raw.hfEndpoint === 'string') {
+    try {
+      return normalizeHfEndpoint(raw.hfEndpoint) || null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function writeCustomHfEndpoint(userDataDir, endpoint) {
+  const normalized = normalizeHfEndpoint(endpoint);
+  writeNativeHostConfig(userDataDir, (existing) => {
+    if (normalized) {
+      existing.hfEndpoint = normalized;
+    } else {
+      delete existing.hfEndpoint;
+    }
+  });
+  return normalized;
+}
+
+function classifyHfEndpointPreset(endpoint) {
+  const lower = (endpoint || '').trim().replace(/\/+$/, '').toLowerCase();
+  if (!lower || lower === DEFAULT_HF_ENDPOINT) return 'official';
+  if (lower === HF_MIRROR_ENDPOINT) return 'hf-mirror';
+  return 'custom';
+}
+
+function resolveHfEndpoint({ envHfEndpoint, customEndpoint }) {
+  const envTrimmed = typeof envHfEndpoint === 'string' ? envHfEndpoint.trim().replace(/\/+$/, '') : '';
+  if (envTrimmed) {
+    return {
+      endpoint: envTrimmed,
+      preset: classifyHfEndpointPreset(envTrimmed),
+      isCustom: false,
+      envOverride: true,
+    };
+  }
+  const customTrimmed = typeof customEndpoint === 'string' ? customEndpoint.trim().replace(/\/+$/, '') : '';
+  if (customTrimmed && customTrimmed.toLowerCase() !== DEFAULT_HF_ENDPOINT) {
+    return {
+      endpoint: customTrimmed,
+      preset: classifyHfEndpointPreset(customTrimmed),
+      isCustom: true,
+      envOverride: false,
+    };
+  }
+  return {
+    endpoint: DEFAULT_HF_ENDPOINT,
+    preset: 'official',
+    isCustom: false,
+    envOverride: false,
+  };
+}
+
+function resolveModelCacheDir({ envHfHome, userDataDir, customDir }) {
+  const defaultDir = userDataDir ? path.join(userDataDir, 'hf-cache') : '';
+  const envTrimmed = typeof envHfHome === 'string' ? envHfHome.trim() : '';
+  if (envTrimmed) {
+    return { dir: envTrimmed, defaultDir, isCustom: false, envOverride: true };
+  }
+  const customTrimmed = typeof customDir === 'string' ? customDir.trim() : '';
+  if (customTrimmed) {
+    return { dir: customTrimmed, defaultDir, isCustom: true, envOverride: false };
+  }
+  return { dir: defaultDir, defaultDir, isCustom: false, envOverride: false };
+}
+
 class NativeHostManager {
   constructor() {
     this.proc = null;
@@ -76,12 +255,26 @@ class NativeHostManager {
       const readline = require('readline');
       const { app } = require('electron');
       // Respect a pre-set HF_HOME (e.g. populated by sidecar/setup.sh) so manual
-      // testing reuses the same model cache; otherwise isolate under userData.
-      const hfHome = process.env.HF_HOME || path.join(app.getPath('userData'), 'hf-cache');
+      // testing reuses the same model cache; otherwise honor a user-configured
+      // custom model directory (e.g. external drive) or fall back to userData.
+      const userDataDir = process.env.SOKUJI_USERDATA || (app ? app.getPath('userData') : '');
+      let hfHome = process.env.HF_HOME;
+      if (!hfHome) {
+        hfHome = resolveModelCacheDir({
+          envHfHome: process.env.HF_HOME,
+          userDataDir,
+          customDir: readCustomModelDir(userDataDir),
+        }).dir;
+      }
+      try { fs.mkdirSync(hfHome, { recursive: true }); } catch (_) {}
+      const hfMirrorInfo = resolveHfEndpoint({
+        envHfEndpoint: process.env.HF_ENDPOINT,
+        customEndpoint: readCustomHfEndpoint(userDataDir),
+      });
       // Large optional runtimes (Japanese UniDic / pyopenjtalk) download here —
       // never into the read-only app bundle site-packages.
       const extrasDir = process.env.SOKUJI_EXTRAS_DIR
-        || path.join(app.getPath('userData'), 'sidecar-extras');
+        || (app ? path.join(app.getPath('userData'), 'sidecar-extras') : '');
       const envOverride = process.env.SOKUJI_SIDECAR_PYTHON;
       // Skip SKU detection / userData resolution entirely when an explicit
       // override is set: resolveSidecarLaunch ignores bundleRoot in that case
@@ -124,11 +317,19 @@ class NativeHostManager {
       // No CUDA/cuDNN LD_LIBRARY_PATH surgery: the sidecar pins them in-process
       // via onnxruntime.preload_dlls() at startup (spec D8).
       const env = { ...process.env, HF_HOME: hfHome, SOKUJI_EXTRAS_DIR: extrasDir };
+      if (hfMirrorInfo.endpoint && hfMirrorInfo.endpoint !== DEFAULT_HF_ENDPOINT) {
+        env.HF_ENDPOINT = hfMirrorInfo.endpoint;
+        // Mirrors proxy standard HF HTTP/LFS endpoints rather than Xet CAS; disable
+        // Xet on non-official mirrors unless the user explicitly configured it.
+        if (!env.HF_HUB_DISABLE_XET) env.HF_HUB_DISABLE_XET = '1';
+      } else if (!process.env.HF_ENDPOINT) {
+        delete env.HF_ENDPOINT;
+      }
       if (launch.source === 'embedded') env.MAO_CHAT_LIVE_CAPTIONS_RUNTIME = '1';
 
       // If packaged sidecar code exists in app resources, prioritize it so catalog & fixes update with app releases
-      const packagedSidecar = path.join(process.resourcesPath, 'sidecar');
-      if (fs.existsSync(packagedSidecar)) {
+      const packagedSidecar = process.resourcesPath ? path.join(process.resourcesPath, 'sidecar') : null;
+      if (packagedSidecar && fs.existsSync(packagedSidecar)) {
         env.PYTHONPATH = packagedSidecar + (env.PYTHONPATH ? path.delimiter + env.PYTHONPATH : '');
         try {
           const srcPkg = path.join(packagedSidecar, 'sokuji_sidecar');
@@ -146,6 +347,7 @@ class NativeHostManager {
         cwd: launch.cwd, env,
       });
       this.proc = child;
+      this._userDataDir = userDataDir;
       const rl = readline.createInterface({ input: child.stdout });
       const onLine = (line) => {
         const port = parseHandshake(line);
@@ -153,13 +355,17 @@ class NativeHostManager {
           // Duration in the log = the field observability for "engine starts
           // slowly" reports (normal ~0.2s; post-install writeback can stretch it).
           console.log(`[MAO Chat] [native-host] handshake in ${Date.now() - spawnedAt} ms (source: ${launch.source}, port ${port})`);
-          this.port = port; rl.off('line', onLine); resolve({ port });
+          this.port = port;
+          writeRuntimeDiscovery(userDataDir, { port, pid: child.pid, source: launch.source });
+          rl.off('line', onLine);
+          resolve({ port });
         }
       };
       rl.on('line', onLine);
       child.stderr.on('data', (d) => console.error('[MAO Chat] [native-host]', d.toString().trim()));
       child.on('exit', (code) => {
         console.warn('[MAO Chat] [native-host] exited', code);
+        clearRuntimeDiscovery(userDataDir, child.pid);
         const preHandshake = !this.port;
         this.proc = null; this.port = null; this._starting = null;
         // A crash before the handshake must fail fast — without this the
@@ -181,20 +387,119 @@ class NativeHostManager {
   }
 
   stop() {
+    const pid = this.proc ? this.proc.pid : null;
     if (this.proc) { try { this.proc.kill(); } catch (_) {} }
+    if (this._userDataDir) clearRuntimeDiscovery(this._userDataDir, pid);
     this.proc = null; this.port = null; this._starting = null;
   }
 
   status() { return { running: !!this.proc, port: this.port }; }
 
-  registerIpc(ipcMain) {
+  _getModelDirInfo() {
+    const { app } = require('electron');
+    const userDataDir = process.env.SOKUJI_USERDATA || app.getPath('userData');
+    return resolveModelCacheDir({
+      envHfHome: process.env.HF_HOME,
+      userDataDir,
+      customDir: readCustomModelDir(userDataDir),
+    });
+  }
+
+  _getModelMirrorInfo() {
+    const { app } = require('electron');
+    const userDataDir = process.env.SOKUJI_USERDATA || app.getPath('userData');
+    return resolveHfEndpoint({
+      envHfEndpoint: process.env.HF_ENDPOINT,
+      customEndpoint: readCustomHfEndpoint(userDataDir),
+    });
+  }
+
+  registerIpc(ipcMain, getMainWindow) {
     ipcMain.handle('native-host:start', async () => {
       try { return { ok: true, ...(await this.start()) }; }
       catch (e) { return { ok: false, error: e.message }; }
     });
     ipcMain.handle('native-host:stop', () => { this.stop(); return { ok: true }; });
     ipcMain.handle('native-host:status', () => ({ ok: true, ...this.status() }));
+    ipcMain.handle('native-host:get-model-dir', () => {
+      try { return { ok: true, ...this._getModelDirInfo() }; }
+      catch (e) { return { ok: false, error: e.message }; }
+    });
+    ipcMain.handle('native-host:select-model-dir', async () => {
+      try {
+        const { app, dialog } = require('electron');
+        const current = this._getModelDirInfo();
+        if (current.envOverride) {
+          return { ok: false, error: 'HF_HOME environment variable is overriding the model directory' };
+        }
+        const parentWin = typeof getMainWindow === 'function' ? getMainWindow() : undefined;
+        const res = await dialog.showOpenDialog(parentWin && !parentWin.isDestroyed() ? parentWin : undefined, {
+          title: '选择模型存放文件夹',
+          defaultPath: current.dir || undefined,
+          properties: ['openDirectory', 'createDirectory'],
+        });
+        if (res.canceled || !res.filePaths || res.filePaths.length === 0) {
+          return { ok: false, canceled: true };
+        }
+        const selected = res.filePaths[0];
+        const userDataDir = process.env.SOKUJI_USERDATA || app.getPath('userData');
+        writeCustomModelDir(userDataDir, selected);
+        this.stop();
+        return { ok: true, ...this._getModelDirInfo() };
+      } catch (e) {
+        return { ok: false, error: e.message };
+      }
+    });
+    ipcMain.handle('native-host:reset-model-dir', () => {
+      try {
+        const { app } = require('electron');
+        const userDataDir = process.env.SOKUJI_USERDATA || app.getPath('userData');
+        writeCustomModelDir(userDataDir, null);
+        this.stop();
+        return { ok: true, ...this._getModelDirInfo() };
+      } catch (e) {
+        return { ok: false, error: e.message };
+      }
+    });
+    ipcMain.handle('native-host:get-model-mirror', () => {
+      try { return { ok: true, ...this._getModelMirrorInfo() }; }
+      catch (e) { return { ok: false, error: e.message }; }
+    });
+    ipcMain.handle('native-host:set-model-mirror', (_event, payload) => {
+      try {
+        const { app } = require('electron');
+        const current = this._getModelMirrorInfo();
+        if (current.envOverride) {
+          return { ok: false, error: 'HF_ENDPOINT environment variable is overriding the model download mirror' };
+        }
+        const rawEndpoint = typeof payload === 'string' ? payload : payload?.endpoint;
+        const userDataDir = process.env.SOKUJI_USERDATA || app.getPath('userData');
+        writeCustomHfEndpoint(userDataDir, rawEndpoint);
+        this.stop();
+        return { ok: true, ...this._getModelMirrorInfo() };
+      } catch (e) {
+        return { ok: false, error: e.message };
+      }
+    });
   }
 }
 
-module.exports = { resolvePython, resolveSidecarLaunch, parseHandshake, NativeHostManager, HANDSHAKE_TIMEOUT_MS };
+module.exports = {
+  resolvePython,
+  resolveSidecarLaunch,
+  parseHandshake,
+  DEFAULT_HF_ENDPOINT,
+  HF_MIRROR_ENDPOINT,
+  readCustomModelDir,
+  writeCustomModelDir,
+  resolveModelCacheDir,
+  normalizeHfEndpoint,
+  readCustomHfEndpoint,
+  writeCustomHfEndpoint,
+  resolveHfEndpoint,
+  writeRuntimeDiscovery,
+  readRuntimeDiscovery,
+  clearRuntimeDiscovery,
+  NativeHostManager,
+  HANDSHAKE_TIMEOUT_MS,
+};

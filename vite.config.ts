@@ -259,7 +259,7 @@ export default defineConfig(({ command, mode }) => {
     build: {
       outDir: 'build',
       assetsDir: 'static',
-      sourcemap: true
+      sourcemap
     },
     worker: {
       format: 'es',
